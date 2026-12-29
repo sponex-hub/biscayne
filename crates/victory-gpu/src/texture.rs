@@ -31,10 +31,53 @@ macro_rules! once {
     }};
 }
 
+/// One subresource dispatch for GPU compute detiling (`crate::host::DETILE_CS`).
+struct DetileDispatch {
+    base_off: u32,
+    width: u32,
+    height: u32,
+    elem_bytes: u32,
+    row_pitch: u32,
+    out_off: u32,
+    tables_off: u64,
+    rows_table_off: u32,
+    tiled_len: u32,
+}
+
+/// GPU-side resources for compute-shader detiling of a large tiled 2D texture.
+struct GpuDetile {
+    tiled_upload: ID3D12Resource,
+    tiled_ptr: *mut u8,
+    tiled_gpu: u64,
+    tiled_size: usize,
+    _tables_upload: ID3D12Resource,
+    tables_gpu: u64,
+    linear_gpu: ID3D12Resource,
+    linear_gpu_va: u64,
+    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+    dispatches: Vec<DetileDispatch>,
+    /// Tracks whether `linear_gpu` is already in `COPY_SOURCE` (true) or `COMMON` (false).
+    in_copy_source: std::sync::atomic::AtomicBool,
+}
+
+// SAFETY: GPU resources and mapped upload pointer are written under `Staging::last`
+// lock before submission and read by the GPU on `host.queue`.
+unsafe impl Send for GpuDetile {}
+unsafe impl Sync for GpuDetile {}
+
+static PENDING_DETILES: Mutex<Vec<Arc<GpuDetile>>> = Mutex::new(Vec::new());
+
+fn gpu_detile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_DETILE").is_none_or(|v| v != "0"))
+}
+
 /// A texture's upload state: the staging buffer laid out as the host
 /// texture's subresources, and what was last detiled.
 pub(crate) struct Staging {
     buffer: ID3D12Resource,
+    /// Optional GPU compute detile path for large tiled 2D textures.
+    gpu: Option<Arc<GpuDetile>>,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     total: u64,
@@ -564,12 +607,17 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
     crate::list::ensure_state(list, resource, COPY_DEST);
     // The staging buffer lives as long as `staging`, which the deferred
     // refresh below holds until the list is reset.
-    for (i, footprint) in staging.footprints.iter().enumerate() {
+    let (src_res, src_footprints): (&ID3D12Resource, &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT]) =
+        match &staging.gpu {
+            Some(gd) => (&gd.linear_gpu, &gd.footprints),
+            None => (&staging.buffer, &staging.footprints),
+        };
+    for (i, footprint) in src_footprints.iter().enumerate() {
         #[cfg(feature = "diagnostics")]
         {
             let f = footprint.Footprint;
             // SAFETY: live resources.
-            let (gpu, d) = unsafe { (staging.buffer.GetGPUVirtualAddress(), texture.GetDesc()) };
+            let (gpu, d) = unsafe { (src_res.GetGPUVirtualAddress(), texture.GetDesc()) };
             let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
             list.note_read(
                 || {
@@ -580,7 +628,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
                         d.DepthOrArraySize,
                         d.Format.0,
                         d.MipLevels,
-                        staging.footprints.len(),
+                        src_footprints.len(),
                         staging.total,
                         footprint.Offset,
                         f.Width,
@@ -602,7 +650,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(&staging.buffer) },
+            pResource: unsafe { std::mem::transmute_copy(src_res) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                 PlacedFootprint: *footprint,
@@ -901,6 +949,21 @@ impl Staging {
                 desc = ?self.layout.desc,
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
+        }
+        if let Some(gd) = &self.gpu
+            && tiled.len() <= gd.tiled_size
+        {
+            // Fast sequential memcpy into GPU-readable upload buffer; the RTX
+            // compute shader detiles all mips in parallel right before CopyTextureRegion.
+            // SAFETY: `gd.tiled_ptr` is mapped for `gd.tiled_size >= tiled.len()` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(tiled.as_ptr(), gd.tiled_ptr, tiled.len());
+            }
+            PENDING_DETILES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(gd.clone());
+            return;
         }
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
@@ -1230,6 +1293,136 @@ pub(crate) fn refresh_all(stagings: &[Arc<Staging>]) {
     let preparing = &crate::host::PREPARING;
     preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
     preparing[3].fetch_add(read as u64, Relaxed);
+    flush_gpu_detiles();
+}
+
+/// Submits any queued GPU compute detile dispatches on `host.queue` before
+/// the title's command lists execute `CopyTextureRegion`.
+fn flush_gpu_detiles() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let pending = {
+        let mut q = PENDING_DETILES.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *q)
+    };
+    let (Some(h), Some((root, pso))) = (host(), crate::host::detile_pipeline()) else {
+        return;
+    };
+    struct Ring {
+        allocs: [ID3D12CommandAllocator; 4],
+        list: ID3D12GraphicsCommandList,
+        fence: ID3D12Fence,
+        values: [u64; 4],
+        next: u64,
+        kept: [Vec<Arc<GpuDetile>>; 4],
+    }
+    // SAFETY: D3D12 command objects used exclusively under `RING` mutex.
+    unsafe impl Send for Ring {}
+    static RING: Mutex<Option<Ring>> = Mutex::new(None);
+
+    let mut guard = RING.lock().unwrap_or_else(|e| e.into_inner());
+    let ring = match guard.as_mut() {
+        Some(r) => r,
+        None => {
+            let make = || -> Option<Ring> {
+                // SAFETY: live device.
+                unsafe {
+                    let a0: ID3D12CommandAllocator =
+                        h.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                    let a1: ID3D12CommandAllocator =
+                        h.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                    let a2: ID3D12CommandAllocator =
+                        h.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                    let a3: ID3D12CommandAllocator =
+                        h.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                    let list: ID3D12GraphicsCommandList = h
+                        .device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a0, None)
+                        .ok()?;
+                    let _ = list.Close();
+                    let fence: ID3D12Fence = h.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+                    Some(Ring {
+                        allocs: [a0, a1, a2, a3],
+                        list,
+                        fence,
+                        values: [0; 4],
+                        next: 1,
+                        kept: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+                    })
+                }
+            };
+            let Some(r) = make() else { return };
+            *guard = Some(r);
+            guard.as_mut().unwrap()
+        }
+    };
+
+    let slot = (ring.next as usize) & 3;
+    let wait_val = ring.values[slot];
+    // SAFETY: live fence, allocator, list, and queue.
+    unsafe {
+        if wait_val > 0 && ring.fence.GetCompletedValue() < wait_val {
+            while ring.fence.GetCompletedValue() < wait_val {
+                std::thread::yield_now();
+            }
+        }
+        ring.kept[slot].clear();
+        if ring.allocs[slot].Reset().is_err() {
+            return;
+        }
+        if ring.list.Reset(&ring.allocs[slot], Some(pso)).is_err() {
+            return;
+        }
+        ring.list.SetComputeRootSignature(root);
+        ring.list.SetPipelineState(pso);
+
+        for gd in &pending {
+            let before = if gd.in_copy_source.load(Relaxed) {
+                D3D12_RESOURCE_STATE_COPY_SOURCE
+            } else {
+                D3D12_RESOURCE_STATE_COMMON
+            };
+            let to_uav = crate::host::transition(&gd.linear_gpu, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            ring.list.Barred(&[to_uav]);
+            ring.list.SetComputeRootShaderResourceView(1, gd.tiled_gpu);
+            ring.list.SetComputeRootUnorderedAccessView(3, gd.linear_gpu_va);
+            for d in &gd.dispatches {
+                let consts: [u32; 8] = [
+                    d.base_off,
+                    d.width,
+                    d.height,
+                    d.elem_bytes,
+                    d.row_pitch,
+                    d.out_off,
+                    d.rows_table_off,
+                    d.tiled_len,
+                ];
+                ring.list.SetComputeRoot32BitConstants(0, 8, consts.as_ptr().cast(), 0);
+                ring.list.SetComputeRootShaderResourceView(2, gd.tables_gpu + d.tables_off);
+                ring.list.Dispatch(d.width.div_ceil(8), d.height.div_ceil(8), 1);
+            }
+            let to_copy = crate::host::transition(
+                &gd.linear_gpu,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            ring.list.Barred(&[to_copy]);
+            gd.in_copy_source.store(true, Relaxed);
+        }
+
+        if ring.list.Close().is_err() {
+            return;
+        }
+        let cmd: ID3D12CommandList = windows::core::Interface::cast(&ring.list).unwrap();
+        h.queue.ExecuteCommandLists(&[Some(cmd)]);
+        let sig = ring.next;
+        ring.next += 1;
+        ring.values[slot] = sig;
+        ring.kept[slot] = pending;
+        let _ = h.queue.Signal(&ring.fence, sig);
+    }
 }
 
 /// Whether staging memory is cut from big upload buffers
@@ -1317,6 +1510,145 @@ fn upload_memory(total: u64) -> Option<(ID3D12Resource, *mut u8, u64, Option<Pie
     Some((b.buffer.clone(), b.data as *mut u8, offset, Some(Piece { block, offset, len })))
 }
 
+/// Builds GPU compute-detile resources for a large tiled 2D texture (>= 16 KiB).
+fn make_gpu_detile(
+    host: &crate::host::Host,
+    layout: &victory_formats::texture::Layout,
+    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+    base: u64,
+    total: u64,
+    host_mips: u32,
+    host_first: u32,
+    drop: u32,
+    tiled_size: usize,
+) -> Option<Arc<GpuDetile>> {
+    if !gpu_detile_on()
+        || tiled_size < 16_384
+        || tiled_size > 128 * 1024 * 1024
+        || layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR
+        || crate::host::detile_pipeline().is_none()
+    {
+        return None;
+    }
+    let mips_per_slice = host_mips.checked_sub(host_first)?;
+    if mips_per_slice == 0 {
+        return None;
+    }
+    let mut table_bytes: Vec<u8> = Vec::new();
+    let mut dispatches = Vec::with_capacity(footprints.len());
+    let mut local_footprints = Vec::with_capacity(footprints.len());
+    for (i, fp) in footprints.iter().enumerate() {
+        let host_mip = host_first + (i as u32 % mips_per_slice);
+        let slice = i as u32 / mips_per_slice;
+        let title_mip = host_mip + drop;
+        let (base_off, width, height, elem_bytes, cols, rows) =
+            layout.gpu_detile_tables(title_mip, slice)?;
+        let out_off = u32::try_from(fp.Offset.checked_sub(base)?).ok()?;
+        let tables_off = table_bytes.len() as u64;
+        for &c in &cols {
+            table_bytes.extend_from_slice(&c.to_le_bytes());
+        }
+        let rows_table_off = (cols.len() * 4) as u32;
+        for &r in &rows {
+            table_bytes.extend_from_slice(&r.to_le_bytes());
+        }
+        // Align each subresource's table start to 16 bytes for root SRV.
+        while table_bytes.len() % 16 != 0 {
+            table_bytes.push(0);
+        }
+        let mut lfp = *fp;
+        lfp.Offset = u64::from(out_off);
+        local_footprints.push(lfp);
+        dispatches.push(DetileDispatch {
+            base_off,
+            width,
+            height,
+            elem_bytes,
+            row_pitch: fp.Footprint.RowPitch,
+            out_off,
+            tables_off,
+            rows_table_off,
+            tiled_len: u32::try_from(tiled_size).ok()?,
+        });
+    }
+    if table_bytes.is_empty() || dispatches.is_empty() {
+        return None;
+    }
+    let make_buf = |heap_type: D3D12_HEAP_TYPE, size: u64, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| -> Option<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: heap_type,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.next_multiple_of(256),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain buffer creation on live device.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)
+                .ok()?;
+        }
+        res
+    };
+    let tiled_upload = make_buf(
+        D3D12_HEAP_TYPE_UPLOAD,
+        tiled_size as u64,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    )?;
+    let tables_upload = make_buf(
+        D3D12_HEAP_TYPE_UPLOAD,
+        table_bytes.len() as u64,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    )?;
+    let linear_gpu = make_buf(
+        D3D12_HEAP_TYPE_DEFAULT,
+        total,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COMMON,
+    )?;
+    let mut tiled_ptr = std::ptr::null_mut();
+    let mut tables_ptr = std::ptr::null_mut();
+    // SAFETY: mapping upload buffers we just created.
+    unsafe {
+        tiled_upload.Map(0, None, Some(&mut tiled_ptr)).ok()?;
+        tables_upload.Map(0, None, Some(&mut tables_ptr)).ok()?;
+        std::ptr::copy_nonoverlapping(table_bytes.as_ptr(), tables_ptr.cast::<u8>(), table_bytes.len());
+        tables_upload.Unmap(0, None);
+    }
+    // SAFETY: live buffers.
+    let (tiled_gpu, tables_gpu, linear_gpu_va) = unsafe {
+        (
+            tiled_upload.GetGPUVirtualAddress(),
+            tables_upload.GetGPUVirtualAddress(),
+            linear_gpu.GetGPUVirtualAddress(),
+        )
+    };
+    Some(Arc::new(GpuDetile {
+        tiled_upload,
+        tiled_ptr: tiled_ptr.cast::<u8>(),
+        tiled_gpu,
+        tiled_size,
+        _tables_upload: tables_upload,
+        tables_gpu,
+        linear_gpu,
+        linear_gpu_va,
+        footprints: local_footprints,
+        dispatches,
+        in_copy_source: std::sync::atomic::AtomicBool::new(false),
+    }))
+}
+
 /// The staging state of a title texture from mip `first` on, made on first
 /// use (and made anew for larger mips than the one there holds).
 fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<Staging>> {
@@ -1392,8 +1724,10 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    let gpu = make_gpu_detile(host, &layout, &footprints, base, total, host_mips, host_first, drop, size);
     let s = Arc::new(Staging {
         buffer,
+        gpu,
         #[cfg(feature = "diagnostics")]
         total,
         data,

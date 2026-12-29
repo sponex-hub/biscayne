@@ -727,6 +727,41 @@ impl Layout {
         }
         Ok(())
     }
+
+    /// Precomputes separable `(col_offsets, row_offsets)` byte tables for GPU
+    /// compute detiling of a single 2D `(mip, slice)` when `element_bytes` is
+    /// 4, 8, or 16 and `depth == 1`.
+    pub fn gpu_detile_tables(&self, mip: u32, slice: u32) -> Option<(u32, u32, u32, u32, Vec<u32>, Vec<u32>)> {
+        let m = self.mips.get(mip as usize)?;
+        if m.depth != 1 || self.desc.dimension == Dimension::Tex3d || slice >= self.slices || !self.addressable() {
+            return None;
+        }
+        let n = self.desc.element_bytes;
+        if !matches!(n, 4 | 8 | 16) {
+            return None;
+        }
+        let (s, inner) = self.split(slice);
+        let base = u32::try_from(u64::from(s) * self.slice_size + m.offset).ok()?;
+        let linear = self.desc.swizzle == Swizzle::LINEAR;
+        let mut cols = Vec::with_capacity(m.width as usize);
+        let mut rows = Vec::with_capacity(m.height as usize);
+        if linear {
+            for x in 0..m.width {
+                cols.push(x * n);
+            }
+            for y in 0..m.height {
+                rows.push(y * m.pitch * n);
+            }
+        } else {
+            for x in 0..m.width {
+                cols.push(self.column(m, x) as u32);
+            }
+            for y in 0..m.height {
+                rows.push(self.row(m, y, inner) as u32);
+            }
+        }
+        Some((base, m.width, m.height, n, cols, rows))
+    }
 }
 
 /// Copy micro-tile runs inline at a known width, or use each run's length for N = 0.

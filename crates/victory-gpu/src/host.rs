@@ -38,7 +38,7 @@ const RTV_RING: u32 = 1024;
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
-    queue: ID3D12CommandQueue,
+    pub(crate) queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
@@ -1067,6 +1067,70 @@ impl PlanePass {
             Ok((root, pipeline))
         }
     }
+}
+
+/// GPU compute shader that detiles a console tiled 2D subresource into a
+/// linear D3D12 staging buffer using separable `(col_off[x], row_off[y])`
+/// byte-offset tables packed in `tables` (`cols` first, then `rows`).
+const DETILE_CS: &str = r#"
+#define RS "RootConstants(num32BitConstants = 8, b0), SRV(t0), SRV(t1), UAV(u0)"
+ByteAddressBuffer tiled : register(t0);
+ByteAddressBuffer tables : register(t1);
+RWByteAddressBuffer linear_out : register(u0);
+cbuffer params : register(b0) {
+    uint base_off;
+    uint width;
+    uint height;
+    uint elem_bytes;
+    uint row_pitch;
+    uint out_off;
+    uint rows_table_off;
+    uint tiled_len;
+};
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void detile(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) return;
+    uint col = tables.Load(id.x * 4);
+    uint row = tables.Load(rows_table_off + id.y * 4);
+    uint src = base_off + row + col;
+    uint dst = out_off + id.y * row_pitch + id.x * elem_bytes;
+    if (src + elem_bytes > tiled_len) return;
+    if (elem_bytes == 16) {
+        linear_out.Store4(dst, tiled.Load4(src));
+    } else if (elem_bytes == 8) {
+        linear_out.Store2(dst, tiled.Load2(src));
+    } else {
+        linear_out.Store(dst, tiled.Load(src));
+    }
+}
+"#;
+
+/// Compiled root signature and PSO for [`DETILE_CS`].
+pub(crate) fn detile_pipeline() -> Option<&'static (ID3D12RootSignature, ID3D12PipelineState)> {
+    use windows::core::s;
+    static MADE: OnceLock<Option<(ID3D12RootSignature, ID3D12PipelineState)>> = OnceLock::new();
+    MADE.get_or_init(|| {
+        let device = &host()?.device;
+        let cs = compile(DETILE_CS, s!("detile"), s!("cs_5_1")).ok()?;
+        let code = D3D12_SHADER_BYTECODE {
+            pShaderBytecode: cs.as_ptr().cast(),
+            BytecodeLength: cs.len(),
+        };
+        // SAFETY: root signature is embedded in `cs`; bytecode lives across creation.
+        unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &cs[..]).ok()?;
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: code,
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&desc).ok()?;
+            tracing::info!("GPU compute detile pipeline ready");
+            Some((root, pso))
+        }
+    })
+    .as_ref()
 }
 
 /// The pass that stands in for the title's upscaler (`crate::upscale`): the
