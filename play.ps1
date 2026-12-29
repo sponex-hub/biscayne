@@ -38,6 +38,8 @@ $env:VICTORY_LATE_WAIT           = '3'
 $env:VICTORY_LATE_WAIT_LISTS     = '256'        # avoid 160+ ms stalls on the default 128 in-flight list cap
 $env:VICTORY_WIDE_BACK           = '1'
 $env:VICTORY_WIDE_REFRESH        = '1'          # parallelize buffer refreshes across CPU threads
+$env:VICTORY_KEEP_SNAPSHOTS      = '1'          # reuse CPU shadow snapshots across frames
+$env:VICTORY_KEEP_SNAPSHOTS_MB   = '256'
 $env:VICTORY_CARD_BUFFERS_MIN_MB = '1'
 $env:VICTORY_CARD_BUFFERS_MB     = '1536'       # keep all >=1 MiB shader-written buffers on GPU (0 MB CPU fallback)
 $env:VICTORY_TEXTURE_DROP_MIPS   = '1'          # drop 1 mip on large 2D textures (4x less VRAM, keeps character textures crisp)
