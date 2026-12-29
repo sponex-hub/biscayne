@@ -165,20 +165,75 @@ pub struct WithTitleDlls<'a> {
     pub dlls: &'a [(String, LoadedImage)],
 }
 
+static BINK_OPEN_ORIG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BINK_OPEN_OPTS_ORIG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BINK_BOOT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+extern "system" fn bink_open_skip(name: *const u8, flags: u32) -> *mut std::ffi::c_void {
+    if BINK_BOOT.get_or_init(std::time::Instant::now).elapsed().as_secs() < 25 {
+        tracing::info!("VICTORY_SKIP_INTRO=1: skipping boot BinkOpen (IAT)");
+        return std::ptr::null_mut();
+    }
+    let orig = BINK_OPEN_ORIG.load(std::sync::atomic::Ordering::Relaxed);
+    if orig == 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: original BinkOpen address from Bink2Scarlett.dll.
+    let f: extern "system" fn(*const u8, u32) -> *mut std::ffi::c_void =
+        unsafe { std::mem::transmute(orig) };
+    f(name, flags)
+}
+
+extern "system" fn bink_open_opts_skip(
+    name: *const u8,
+    opts: *const std::ffi::c_void,
+    flags: u32,
+) -> *mut std::ffi::c_void {
+    if BINK_BOOT.get_or_init(std::time::Instant::now).elapsed().as_secs() < 25 {
+        tracing::info!("VICTORY_SKIP_INTRO=1: skipping boot BinkOpenWithOptions (IAT)");
+        return std::ptr::null_mut();
+    }
+    let orig = BINK_OPEN_OPTS_ORIG.load(std::sync::atomic::Ordering::Relaxed);
+    if orig == 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: original BinkOpenWithOptions address from Bink2Scarlett.dll.
+    let f: extern "system" fn(*const u8, *const std::ffi::c_void, u32) -> *mut std::ffi::c_void =
+        unsafe { std::mem::transmute(orig) };
+    f(name, opts, flags)
+}
+
 impl ImportResolver for WithTitleDlls<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
         if found != Resolution::Missing {
             return found;
         }
-        self.dlls
+        let Some(mut address) = self
+            .dlls
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(dll))
             .and_then(|(_, image)| image.export_symbol(symbol))
-            .map_or(Resolution::Missing, |address| Resolution::Found {
-                address,
-                provenance: Provenance::Title,
-            })
+        else {
+            return Resolution::Missing;
+        };
+        if dll.eq_ignore_ascii_case("Bink2Scarlett.dll")
+            && std::env::var_os("VICTORY_SKIP_INTRO").is_some_and(|v| v == "1")
+            && let ImportSymbol::Name { name, .. } = symbol
+        {
+            let _ = BINK_BOOT.get_or_init(std::time::Instant::now);
+            if name == "BinkOpen" {
+                BINK_OPEN_ORIG.store(address, std::sync::atomic::Ordering::Relaxed);
+                address = bink_open_skip as *const () as usize;
+            } else if name == "BinkOpenWithOptions" {
+                BINK_OPEN_OPTS_ORIG.store(address, std::sync::atomic::Ordering::Relaxed);
+                address = bink_open_opts_skip as *const () as usize;
+            }
+        }
+        Resolution::Found {
+            address,
+            provenance: Provenance::Title,
+        }
     }
 }
 
