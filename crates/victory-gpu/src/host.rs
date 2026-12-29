@@ -1087,22 +1087,19 @@ float4 upscale(float4 p : SV_Position) : SV_Target {
     float3 n1 = max(colour.SampleLevel(smooth, max(uv - dx, 0.0),   0).rgb, 0.0);
     float3 n2 = max(colour.SampleLevel(smooth, min(uv + dy, limit), 0).rgb, 0.0);
     float3 n3 = max(colour.SampleLevel(smooth, max(uv - dy, 0.0),   0).rgb, 0.0);
-    // Clamp isolated 1-pixel specular fireflies (e.g. hair/edges without FSR TAA).
     float3 nmin = min(min(n0, n1), min(n2, n3));
     float3 nmax = max(max(n0, n1), max(n2, n3));
     float3 nmid = 0.25 * (n0 + n1 + n2 + n3);
     float luma  = dot(c, float3(0.2126, 0.7152, 0.0722));
     float lmax  = dot(nmax, float3(0.2126, 0.7152, 0.0722));
-    if (luma > lmax * 1.35 + 0.04) {
-        c = lerp(c, nmid, 0.75);
+    // Only suppress extreme 1-pixel specular fireflies; otherwise apply crisp CAS sharpening.
+    if (luma > lmax * 2.5 + 0.15) {
+        c = lerp(c, nmid, 0.65);
     } else {
-        c = clamp(c, nmin * 0.85, nmax * 1.15 + 0.02);
+        float3 sharp = c + (c - nmid) * 0.45;
+        c = clamp(sharp, min(c, nmin), max(c, nmax));
     }
-    // Gentle shadow-toe ambient lift so unlit surfaces (without RTGI) aren't crushed to pure black.
-    float l2 = dot(c, float3(0.2126, 0.7152, 0.0722));
-    float dark = saturate(1.0 - l2 * 10.0);
-    c += dark * (0.015 * c + 0.004);
-    return float4(c, 1.0);
+    return float4(max(c, 0.0), 1.0);
 }
 "#;
 
