@@ -613,7 +613,7 @@ pub(crate) fn probe_view_limit() {
 /// still holds its own; a draw refused its table read slots never made
 /// for it, and the card stopped within frames). 2^18 leaves 737,000; a
 /// table past them is made afresh in these slots like any other.
-pub(crate) const DYNAMIC: u32 = 1 << 18;
+pub(crate) const DYNAMIC: u32 = 5 << 16;
 
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
@@ -2153,6 +2153,50 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 let mut desc = desc.as_ref().map(srv_desc);
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
+                }
+                if let Some(ref mut srv) = desc
+                    && let Some((_, rd)) = crate::resource::texture_memory(resource)
+                {
+                    // SAFETY: a live texture.
+                    let host_mips = u32::from(unsafe { texture.GetDesc() }.MipLevels);
+                    let drop = u32::from(rd.mip_levels).saturating_sub(host_mips);
+                    if drop > 0 && host_mips > 0 {
+                        let adjust = |most: &mut u32, levels: &mut u32, min_lod: &mut f32| {
+                            let old_most = *most;
+                            let new_most = old_most.saturating_sub(drop).min(host_mips - 1);
+                            if *levels != u32::MAX {
+                                let new_end = old_most
+                                    .saturating_add(*levels)
+                                    .saturating_sub(drop)
+                                    .min(host_mips);
+                                *levels = new_end.saturating_sub(new_most).max(1);
+                            }
+                            *most = new_most;
+                            *min_lod = (*min_lod - drop as f32).max(0.0);
+                        };
+                        // SAFETY: union member matches `srv.ViewDimension`.
+                        unsafe {
+                            match srv.ViewDimension {
+                                D3D12_SRV_DIMENSION_TEXTURE2D => {
+                                    let v = &mut srv.Anonymous.Texture2D;
+                                    adjust(&mut v.MostDetailedMip, &mut v.MipLevels, &mut v.ResourceMinLODClamp);
+                                }
+                                D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                                    let v = &mut srv.Anonymous.Texture2DArray;
+                                    adjust(&mut v.MostDetailedMip, &mut v.MipLevels, &mut v.ResourceMinLODClamp);
+                                }
+                                D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                                    let v = &mut srv.Anonymous.TextureCube;
+                                    adjust(&mut v.MostDetailedMip, &mut v.MipLevels, &mut v.ResourceMinLODClamp);
+                                }
+                                D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                                    let v = &mut srv.Anonymous.TextureCubeArray;
+                                    adjust(&mut v.MostDetailedMip, &mut v.MipLevels, &mut v.ResourceMinLODClamp);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {

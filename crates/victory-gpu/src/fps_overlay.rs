@@ -56,7 +56,7 @@ pub(crate) fn start(owner: HWND) {
 }
 
 fn run(owner: HWND) {
-    const CLASS: PCWSTR = w!("VIctoryFps");
+    const CLASS: PCWSTR = w!("BiscayneFps");
     // SAFETY: registers our class once and creates a window of it, owned
     // by ours, on this thread.
     unsafe {
@@ -80,7 +80,7 @@ fn run(owner: HWND) {
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             CLASS,
-            w!("VIctory fps"),
+            w!("Biscayne fps"),
             WS_POPUP,
             0,
             0,

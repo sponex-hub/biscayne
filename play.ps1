@@ -6,10 +6,13 @@
 # Each run writes logs\<date_time>\err.txt (the runtime's log) and out.txt. Share err.txt when reporting a crash.
 param(
     [string]$Game = '',
-    [switch]$Release,            # use target\release instead of target\diag
+    [switch]$Diag,               # use target\diag (with diagnostics) instead of target\release
     [switch]$SeriesX,            # run as the larger console (about half the frame rate of the default Series S mode)
     [switch]$NoWarm,             # skip the shader warm-up even if this build has not done it
-    [switch]$Warm                # redo the shader warm-up even if this build already did it
+    [switch]$Warm,               # redo the shader warm-up even if this build already did it
+    [switch]$NoPrecompile,       # skip pre-building render pipelines before launch
+    [switch]$Precompile,         # force pre-building render pipelines even if already up to date
+    [switch]$PrecompileUsed      # pre-build only --used pipelines instead of all recorded pipelines
 )
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -19,10 +22,10 @@ if (-not $Game) { throw 'Pass -Game "<path to game_scarlett_master.exe>" once.' 
 if (-not (Test-Path $Game)) { throw "Game executable not found: $Game" }
 Set-Content -Path $remember -Value $Game -Encoding utf8
 
-$build = if ($Release) { 'release' } else { 'diag' }
-$exe = Join-Path $root "target\$build\victory.exe"
+$build = if ($Diag) { 'diag' } else { 'release' }
+$exe = Join-Path $root "target\$build\biscayne.exe"
 if (-not (Test-Path $exe)) {
-    throw "Not built yet: $exe. Build first: cargo build --locked --profile diag -p victory --features diagnostics"
+    throw "Not built yet: $exe. Build first: cargo build --locked --release -p victory"
 }
 
 # Recommended preset (shadowdog00's, tested on an RTX 5060 Ti and an RX 6700 XT 12 GB).
@@ -32,11 +35,16 @@ $env:VICTORY_SHADER_LOOP_LIMIT   = '256'        # without it the GPU hangs in th
 $env:VICTORY_RELAY               = '2'
 $env:VICTORY_INDIRECT_WINDOW     = '1'          # if the game loses the GPU, remove this first
 $env:VICTORY_LATE_WAIT           = '3'
+$env:VICTORY_LATE_WAIT_LISTS     = '256'        # avoid 160+ ms stalls on the default 128 in-flight list cap
 $env:VICTORY_WIDE_BACK           = '1'
+$env:VICTORY_WIDE_REFRESH        = '1'          # parallelize buffer refreshes across CPU threads
 $env:VICTORY_CARD_BUFFERS_MIN_MB = '1'
-$env:VICTORY_CARD_BUFFERS_MB     = '1024'
+$env:VICTORY_CARD_BUFFERS_MB     = '1536'       # keep all >=1 MiB shader-written buffers on GPU (0 MB CPU fallback)
+$env:VICTORY_TEXTURE_DROP_MIPS   = '1'          # drop 1 mip on large 2D textures (4x less VRAM, keeps character textures crisp)
+$env:VICTORY_TEXTURE_BUDGET_MB   = '3584'       # keep texture pool under 3.5 GB so VRAM never spills to system RAM
 $env:VICTORY_JOIN_COPIES         = '1'
 $env:VICTORY_CARD_REHASH_RUNS    = '1'
+$env:VICTORY_SKIP_INTRO          = '1'          # skip boot intro Bink videos on launch
 $console = if ($SeriesX) { 'series-x' } else { 'series-s' }
 
 # Shader warm-up: without it every shader is translated and compiled while the game runs, behind a
@@ -58,9 +66,34 @@ if ($Warm -or (-not $NoWarm -and -not $warmed)) {
     }
 }
 
+# Pre-build render pipelines (graphics, mesh, compute) into the D3D12 Pipeline Library
+# before starting the game so they load in milliseconds instead of compiling mid-frame.
+# Only runs when the binary or recorded pipeline list changed (or when -Precompile is passed).
+$createdFile = Join-Path $env:LOCALAPPDATA 'victory\cache\created-pipelines.bin'
+$createdStamp = if (Test-Path $createdFile) {
+    $ci = Get-Item $createdFile
+    "$($ci.Length)|$($ci.LastWriteTimeUtc.Ticks)"
+} else { '' }
+$preStamp = "$stamp|$createdStamp|$PrecompileUsed"
+$preStampFile = Join-Path $root 'play.local.precompile'
+$precompiled = (Test-Path $preStampFile) -and ((Get-Content $preStampFile -Raw).Trim() -eq $preStamp)
+if ($Precompile -or (-not $NoPrecompile -and -not $precompiled)) {
+    $gameDir = Split-Path -Parent $Game
+    $preArgs = @('precompile')
+    if ($PrecompileUsed) { $preArgs += '--used' }
+    $preArgs += $gameDir
+    Write-Host "Pre-building render pipelines before launch ($(if ($PrecompileUsed) { '--used' } else { 'all recorded' }))..."
+    & $exe @preArgs
+    if ($LASTEXITCODE -eq 0) {
+        Set-Content -Path $preStampFile -Value $preStamp -Encoding utf8
+    } else {
+        Write-Warning "Pipeline precompile exited with code $LASTEXITCODE; continuing to launch."
+    }
+}
+
 $log = Join-Path $root ('logs\' + (Get-Date -Format 'yyyyMMdd_HHmmss'))
 New-Item -ItemType Directory -Force $log | Out-Null
-"victory $build | console $console | $([Environment]::OSVersion.VersionString) | game $Game" | Set-Content (Join-Path $log 'run.txt') -Encoding utf8
+"biscayne $build | console $console | $([Environment]::OSVersion.VersionString) | game $Game" | Set-Content (Join-Path $log 'run.txt') -Encoding utf8
 Write-Host "Log: $log\err.txt"
 $p = Start-Process -FilePath $exe -WorkingDirectory $root -PassThru `
     -ArgumentList 'run', "`"$Game`"", '--console', $console, '--execute' `

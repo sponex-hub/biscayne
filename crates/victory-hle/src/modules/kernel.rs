@@ -165,6 +165,21 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
                 return victory_gpu::upscaler_dispatch(original as usize) as *mut c_void;
             }
         }
+        // `VICTORY_SKIP_INTRO=1`: skip boot intro Bink movies by returning NULL
+        // from BinkOpen / BinkOpenWithOptions during startup.
+        if (name as usize) >= 0x1_0000
+            && std::env::var_os("VICTORY_SKIP_INTRO").is_some_and(|v| v == "1")
+            && runtime::image_path(module as usize)
+                .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().contains("bink2"))
+        {
+            let sym = narrow(name);
+            if sym == "BinkOpen" || sym == "BinkOpenWithOptions" {
+                let original = host::get_proc_address(module, name);
+                if !original.is_null() {
+                    return hook_bink_open(sym == "BinkOpenWithOptions", original as usize) as *mut c_void;
+                }
+            }
+        }
         return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
     };
     // Values below 0x10000 are ordinals; we export by name only.
@@ -204,6 +219,50 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
     let file = path.rsplit('\\').next()?;
     crate::registry::lookup(file, &symbol).map(|address| address as *mut c_void)
+}
+
+static BINK_OPEN_ORIG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BINK_OPEN_OPTS_ORIG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BINK_BOOT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn hook_bink_open(with_opts: bool, original: usize) -> usize {
+    let _ = BINK_BOOT.get_or_init(std::time::Instant::now);
+    if with_opts {
+        BINK_OPEN_OPTS_ORIG.store(original, std::sync::atomic::Ordering::Relaxed);
+        bink_open_with_options_stub as *const () as usize
+    } else {
+        BINK_OPEN_ORIG.store(original, std::sync::atomic::Ordering::Relaxed);
+        bink_open_stub as *const () as usize
+    }
+}
+
+extern "system" fn bink_open_stub(name: *const u8, flags: u32) -> *mut c_void {
+    if BINK_BOOT.get_or_init(std::time::Instant::now).elapsed().as_secs() < 25 {
+        tracing::info!("VICTORY_SKIP_INTRO=1: skipping boot BinkOpen");
+        return std::ptr::null_mut();
+    }
+    let orig = BINK_OPEN_ORIG.load(std::sync::atomic::Ordering::Relaxed);
+    if orig == 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: original BinkOpen address from Bink2Scarlett.dll.
+    let f: extern "system" fn(*const u8, u32) -> *mut c_void = unsafe { std::mem::transmute(orig) };
+    f(name, flags)
+}
+
+extern "system" fn bink_open_with_options_stub(name: *const u8, opts: *const c_void, flags: u32) -> *mut c_void {
+    if BINK_BOOT.get_or_init(std::time::Instant::now).elapsed().as_secs() < 25 {
+        tracing::info!("VICTORY_SKIP_INTRO=1: skipping boot BinkOpenWithOptions");
+        return std::ptr::null_mut();
+    }
+    let orig = BINK_OPEN_OPTS_ORIG.load(std::sync::atomic::Ordering::Relaxed);
+    if orig == 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: original BinkOpenWithOptions address from Bink2Scarlett.dll.
+    let f: extern "system" fn(*const u8, *const c_void, u32) -> *mut c_void =
+        unsafe { std::mem::transmute(orig) };
+    f(name, opts, flags)
 }
 
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`

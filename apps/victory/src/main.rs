@@ -7,6 +7,7 @@ mod agility;
 mod census;
 mod inspect;
 mod precompile;
+mod precompile_ui;
 mod run;
 mod shader;
 mod translate;
@@ -18,7 +19,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(
-    name = "victory",
+    name = "biscayne",
     version,
     about = "Run an Xbox Series title natively on Windows"
 )]

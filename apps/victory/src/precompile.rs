@@ -368,6 +368,7 @@ pub fn run(o: Options) -> Result<()> {
         let _ = std::io::stdout().flush();
     };
     println!("precompile   compiling on {threads} threads; the library is saved every {} s", o.save_every);
+    let ui = crate::precompile_ui::start(work.len());
     std::thread::scope(|s| {
         for at in &at {
             s.spawn(|| {
@@ -401,7 +402,8 @@ pub fn run(o: Options) -> Result<()> {
         }
         let (mut said, mut saved) = (Instant::now(), Instant::now());
         while alive.load(Ordering::Relaxed) > 0 {
-            std::thread::sleep(Duration::from_millis(250));
+            ui.set(done());
+            std::thread::sleep(Duration::from_millis(100));
             if said.elapsed() >= Duration::from_secs(15) {
                 line("");
                 said = Instant::now();
@@ -418,7 +420,9 @@ pub fn run(o: Options) -> Result<()> {
             }
         }
     });
+    ui.set(done());
     d3d12x::save_pipeline_cache();
+    drop(ui);
     line("done: ");
     for (why, count) in lock(&reasons).iter() {
         println!("precompile   left out as in a run: {} ({why})", n(*count));

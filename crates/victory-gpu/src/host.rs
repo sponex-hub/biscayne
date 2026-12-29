@@ -1079,7 +1079,30 @@ SamplerState smooth : register(s0);
 cbuffer sizes : register(b0) { float2 scale; float2 limit; };
 [RootSignature(RS)]
 float4 upscale(float4 p : SV_Position) : SV_Target {
-    return float4(colour.SampleLevel(smooth, min(p.xy * scale, limit), 0).rgb, 1.0);
+    float2 uv = min(p.xy * scale, limit);
+    float2 dx = float2(scale.x, 0.0);
+    float2 dy = float2(0.0, scale.y);
+    float3 c  = max(colour.SampleLevel(smooth, uv, 0).rgb, 0.0);
+    float3 n0 = max(colour.SampleLevel(smooth, min(uv + dx, limit), 0).rgb, 0.0);
+    float3 n1 = max(colour.SampleLevel(smooth, max(uv - dx, 0.0),   0).rgb, 0.0);
+    float3 n2 = max(colour.SampleLevel(smooth, min(uv + dy, limit), 0).rgb, 0.0);
+    float3 n3 = max(colour.SampleLevel(smooth, max(uv - dy, 0.0),   0).rgb, 0.0);
+    // Clamp isolated 1-pixel specular fireflies (e.g. hair/edges without FSR TAA).
+    float3 nmin = min(min(n0, n1), min(n2, n3));
+    float3 nmax = max(max(n0, n1), max(n2, n3));
+    float3 nmid = 0.25 * (n0 + n1 + n2 + n3);
+    float luma  = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float lmax  = dot(nmax, float3(0.2126, 0.7152, 0.0722));
+    if (luma > lmax * 1.35 + 0.04) {
+        c = lerp(c, nmid, 0.75);
+    } else {
+        c = clamp(c, nmin * 0.85, nmax * 1.15 + 0.02);
+    }
+    // Gentle shadow-toe ambient lift so unlit surfaces (without RTGI) aren't crushed to pure black.
+    float l2 = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float dark = saturate(1.0 - l2 * 10.0);
+    c += dark * (0.015 * c + 0.004);
+    return float4(c, 1.0);
 }
 "#;
 
@@ -6957,7 +6980,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = format!(" | Biscayne {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -7453,7 +7476,7 @@ extern "system" fn window_proc(
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    const CLASS: PCWSTR = w!("VIctory");
+    const CLASS: PCWSTR = w!("Biscayne");
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -7476,7 +7499,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("VIctory"),
+            w!("Biscayne"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

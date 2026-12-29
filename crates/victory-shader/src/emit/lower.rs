@@ -7057,6 +7057,97 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
                 float(self, r)
             }
+            "v_cvt_f32_f64" => {
+                if v.sdwa.is_some() || v.dpp.is_some() {
+                    return Err("64-bit operand modifiers");
+                }
+                let op = *v.src.first().ok_or("a missing operand")?;
+                let (lo, hi) = match op {
+                    Operand::Vector { reg, .. } => (
+                        self.i32_of(inst.read(Reg::V(reg)).ok_or("an unread operand")?)?,
+                        self.i32_of(inst.read(Reg::V(reg + 1)).ok_or("an unread operand")?)?,
+                    ),
+                    Operand::Scalar { code, .. } if code != NULL => (
+                        self.i32_of(inst.read(Reg::S(code)).ok_or("an unread operand")?)?,
+                        self.i32_of(inst.read(Reg::S(code + 1)).ok_or("an unread operand")?)?,
+                    ),
+                    Operand::Const(k) => {
+                        let bits = crate::resource::inline(k).ok_or("a special operand")?;
+                        let d = f64::from(f32::from_bits(bits)).to_bits();
+                        (self.s.m.i32(d as u32), self.s.m.i32((d >> 32) as u32))
+                    }
+                    _ => return Err("v_cvt_f32_f64 operand"),
+                };
+                let hi = if v.abs & 1 != 0 {
+                    let k = self.s.m.i32(0x7fff_ffff);
+                    self.s.m.bin(c, Bin::And, hi, k)
+                } else {
+                    hi
+                };
+                let hi = if v.neg & 1 != 0 {
+                    let k = self.s.m.i32(0x8000_0000);
+                    self.s.m.bin(c, Bin::Xor, hi, k)
+                } else {
+                    hi
+                };
+                let k_sign = self.s.m.i32(0x8000_0000);
+                let k_20 = self.s.m.i32(20);
+                let k_7ff = self.s.m.i32(0x7ff);
+                let k_mant = self.s.m.i32(0x000f_ffff);
+                let k_3 = self.s.m.i32(3);
+                let k_29 = self.s.m.i32(29);
+                let k_896 = self.s.m.i32(896);
+                let k_23 = self.s.m.i32(23);
+                let k_inf = self.s.m.i32(0x7f80_0000);
+                let k_1151 = self.s.m.i32(1151);
+                let sign = self.s.m.bin(c, Bin::And, hi, k_sign);
+                let exp64 = self.s.m.bin(c, Bin::LShr, hi, k_20);
+                let exp64 = self.s.m.bin(c, Bin::And, exp64, k_7ff);
+                let mant_hi = self.s.m.bin(c, Bin::And, hi, k_mant);
+                let mant_hi = self.s.m.bin(c, Bin::Shl, mant_hi, k_3);
+                let mant_lo = self.s.m.bin(c, Bin::LShr, lo, k_29);
+                let mant = self.s.m.bin(c, Bin::Or, mant_hi, mant_lo);
+                let exp32 = self.s.m.bin(c, Bin::Sub, exp64, k_896);
+                let exp_sh = self.s.m.bin(c, Bin::Shl, exp32, k_23);
+                let exp_mant = self.s.m.bin(c, Bin::Or, exp_sh, mant);
+                let normal = self.s.m.bin(c, Bin::Or, sign, exp_mant);
+                let inf = self.s.m.bin(c, Bin::Or, sign, k_inf);
+                let under = self.s.m.cmp(c, pred::ULE, exp64, k_896);
+                let over = self.s.m.cmp(c, pred::UGE, exp64, k_1151);
+                let r = self.s.m.select(c, over, inf, normal);
+                let r = self.s.m.select(c, under, sign, r);
+                let r = self.as_float(r);
+                float(self, r)
+            }
+            "v_permlane16_b32" | "v_permlanex16_b32" => {
+                let src0 = s(self, 0)?;
+                let src1 = s(self, 1)?;
+                let src2 = s(self, 2)?;
+                let i32t = self.s.t.i32;
+                let me = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                let k15 = self.s.m.i32(15);
+                let k16 = self.s.m.i32(16);
+                let k8 = self.s.m.i32(8);
+                let k4 = self.s.m.i32(4);
+                let k_row_mask = self.s.m.i32(!15u32);
+                let lane_in_row = self.s.m.bin(c, Bin::And, me, k15);
+                let hi_half = self.s.m.cmp(c, pred::UGE, lane_in_row, k8);
+                let idx_hi = self.s.m.bin(c, Bin::Sub, lane_in_row, k8);
+                let nib_idx = self.s.m.select(c, hi_half, idx_hi, lane_in_row);
+                let shift = self.s.m.bin(c, Bin::Mul, nib_idx, k4);
+                let sel_word = self.s.m.select(c, hi_half, src2, src1);
+                let pick = self.s.m.bin(c, Bin::LShr, sel_word, shift);
+                let pick = self.s.m.bin(c, Bin::And, pick, k15);
+                let row_base = self.s.m.bin(c, Bin::And, me, k_row_mask);
+                let row_base = if name == "v_permlanex16_b32" {
+                    self.s.m.bin(c, Bin::Xor, row_base, k16)
+                } else {
+                    row_base
+                };
+                let target = self.s.m.bin(c, Bin::Or, row_base, pick);
+                let r = self.read_lane(src0, target);
+                int(self, r)
+            }
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
                 // Each source is f32, or with op_sel_hi the low (op_sel: high)
                 // f16 half; neg_hi is the absolute value here.

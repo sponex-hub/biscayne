@@ -81,3 +81,6 @@ Thumbs.db
 /logs/
 /play.local.txt
 /play.local.warm
+
+# Local launcher stamps
+play.local.*

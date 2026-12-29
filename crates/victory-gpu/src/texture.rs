@@ -42,9 +42,11 @@ pub(crate) struct Staging {
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     layout: victory_formats::texture::Layout,
-    /// Mips per array slice.
+    /// Mips per array slice on the host texture.
     mips: u32,
-    /// The first of them that is uploaded, and the bytes of title memory
+    /// Top mips dropped from the host texture relative to the title layout.
+    drop: u32,
+    /// The first host mip that is uploaded, and the bytes of title memory
     /// read for it and the smaller ones.
     first: u32,
     size: usize,
@@ -911,7 +913,7 @@ impl Staging {
             };
             if let Err(e) =
                 self.layout
-                    .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
+                    .detile(tiled, mip + self.drop, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return;
@@ -969,7 +971,7 @@ fn staged_from(resource: This) -> u32 {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref()
         .and_then(|map| map.get(&(resource as usize)))
-        .map_or(u32::MAX, |s| s.first)
+        .map_or(u32::MAX, |s| s.first + s.drop)
 }
 
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
@@ -1287,7 +1289,7 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(resource as usize))
-        && s.first <= first
+        && s.first + s.drop <= first
     {
         return Some(s.clone());
     }
@@ -1307,17 +1309,20 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
     let host = host()?;
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
+    let host_mips = u32::from(d.MipLevels);
+    let drop = layout.desc.mips.saturating_sub(host_mips);
+    let wanted_title = first.max(drop);
     // Only where the title's layout can end behind the smaller mips.
-    let first = if first < u32::from(d.MipLevels) && layout.bytes_from(first) < layout.size {
-        first
+    let host_first = if wanted_title < layout.desc.mips && layout.bytes_from(wanted_title) < layout.size {
+        wanted_title - drop
     } else {
         0
     };
-    let size = layout.bytes_from(first) as usize;
+    let size = layout.bytes_from(host_first + drop) as usize;
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-        u32::from(d.MipLevels)
+        host_mips
     } else {
-        u32::from(d.MipLevels) * u32::from(d.DepthOrArraySize) - first
+        host_mips * u32::from(d.DepthOrArraySize) - host_first
     };
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
     let mut rows = vec![0u32; count as usize];
@@ -1326,7 +1331,7 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
     unsafe {
         host.device.GetCopyableFootprints(
             &d,
-            first,
+            host_first,
             count,
             0,
             Some(footprints.as_mut_ptr()),
@@ -1361,8 +1366,9 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
         footprints,
         rows,
         layout,
-        mips: u32::from(d.MipLevels),
-        first,
+        mips: host_mips,
+        drop,
+        first: host_first,
         size,
         bytes: total,
         memory,

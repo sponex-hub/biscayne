@@ -90,7 +90,7 @@ pub(crate) struct ResourceDesc {
     width: u64,
     height: u32,
     depth_or_array_size: u16,
-    mip_levels: u16,
+    pub(crate) mip_levels: u16,
     format: u32,
     sample_count: u32,
     sample_quality: u32,
@@ -1842,6 +1842,44 @@ fn placed_texture(
     Some((texture?, cut))
 }
 
+/// How many top mip levels to drop from plain, read-only 2D title textures
+/// (`VICTORY_TEXTURE_DROP_MIPS`, default 0). Dropping 2 mips cuts streamed
+/// texture VRAM and CPU detiling by up to 16x on 8 GB GPUs.
+#[cfg(windows)]
+fn drop_mips_for(d: &ResourceDesc) -> u32 {
+    const TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    const TEXTURE2D: u32 = 3;
+    static CONFIGURED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let configured = *CONFIGURED.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_DROP_MIPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+    });
+    if configured == 0
+        || d.dimension != TEXTURE2D
+        || d.flags & (TARGET | DEPTH | UNORDERED) != 0
+        || d.sample_count != 1
+        || d.mip_levels <= 1
+        || d.width < 128
+        || d.height < 128
+    {
+        return 0;
+    }
+    let mut drop = configured.min(u32::from(d.mip_levels) - 1);
+    while drop > 0 {
+        let w = d.width >> drop;
+        let h = d.height >> drop;
+        if w >= 64 && h >= 64 && w % 4 == 0 && h % 4 == 0 {
+            break;
+        }
+        drop -= 1;
+    }
+    drop
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
 #[cfg(windows)]
@@ -1901,6 +1939,14 @@ fn host_texture(
         }
         value
     });
+    if clear_value.is_none() {
+        let drop = drop_mips_for(&d);
+        if drop > 0 {
+            d.width >>= drop;
+            d.height >>= drop;
+            d.mip_levels -= drop as u16;
+        }
+    }
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()

@@ -1043,6 +1043,39 @@ extern "system" fn copy_texture_region(
         crate::texture::host_written(dst.resource);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
+        // Remap subresource indices if either texture had top mips dropped.
+        let remap_sub = |res: This, host_tex: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, loc: &mut CopyLocation| -> bool {
+            if loc.kind != 0 {
+                return true;
+            }
+            let Some((_, rd)) = crate::resource::texture_memory(res) else {
+                return true;
+            };
+            // SAFETY: a live texture.
+            let host_mips = u32::from(unsafe { host_tex.GetDesc() }.MipLevels);
+            let title_mips = u32::from(rd.mip_levels);
+            let drop = title_mips.saturating_sub(host_mips);
+            if drop == 0 || title_mips == 0 || host_mips == 0 {
+                return true;
+            }
+            let sub = loc.footprint.offset as u32;
+            let slice = sub / title_mips;
+            let mip = sub % title_mips;
+            if mip < drop {
+                return false;
+            }
+            loc.footprint.offset = u64::from(slice * host_mips + (mip - drop));
+            true
+        };
+        if !remap_sub(dst.resource, to, &mut to_location) {
+            return;
+        }
+        if src.kind == 0
+            && let Some(src_tex) = crate::resource::host_resource(src.resource)
+            && !remap_sub(src.resource, src_tex, &mut from)
+        {
+            return;
+        }
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
