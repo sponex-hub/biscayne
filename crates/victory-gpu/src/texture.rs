@@ -58,6 +58,13 @@ struct GpuDetile {
     dispatches: Vec<DetileDispatch>,
     /// Tracks whether `linear_gpu` is already in `COPY_SOURCE` (true) or `COMMON` (false).
     in_copy_source: std::sync::atomic::AtomicBool,
+    budget_bytes: u64,
+}
+
+impl Drop for GpuDetile {
+    fn drop(&mut self) {
+        GPU_DETILE_BYTES.fetch_sub(self.budget_bytes, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 // SAFETY: GPU resources and mapped upload pointer are written under `Staging::last`
@@ -1510,7 +1517,11 @@ fn upload_memory(total: u64) -> Option<(ID3D12Resource, *mut u8, u64, Option<Pie
     Some((b.buffer.clone(), b.data as *mut u8, offset, Some(Piece { block, offset, len })))
 }
 
-/// Builds GPU compute-detile resources for a large tiled 2D texture (>= 16 KiB).
+static GPU_DETILE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const GPU_DETILE_BUDGET: u64 = 128 << 20; // cap GPU detile buffers at 128 MiB total
+
+/// Builds GPU compute-detile resources for large tiled 2D textures (>= 256 KiB),
+/// capped at 128 MiB total so 8 GB VRAM is never pressured.
 fn make_gpu_detile(
     host: &crate::host::Host,
     layout: &victory_formats::texture::Layout,
@@ -1522,12 +1533,17 @@ fn make_gpu_detile(
     drop: u32,
     tiled_size: usize,
 ) -> Option<Arc<GpuDetile>> {
+    use std::sync::atomic::Ordering::Relaxed;
     if !gpu_detile_on()
-        || tiled_size < 16_384
-        || tiled_size > 128 * 1024 * 1024
+        || tiled_size < 262_144
+        || tiled_size > 32 * 1024 * 1024
         || layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR
         || crate::host::detile_pipeline().is_none()
     {
+        return None;
+    }
+    let need = total.saturating_add(tiled_size as u64);
+    if GPU_DETILE_BYTES.load(Relaxed).saturating_add(need) > GPU_DETILE_BUDGET {
         return None;
     }
     let mips_per_slice = host_mips.checked_sub(host_first)?;
@@ -1634,6 +1650,7 @@ fn make_gpu_detile(
             linear_gpu.GetGPUVirtualAddress(),
         )
     };
+    GPU_DETILE_BYTES.fetch_add(need, Relaxed);
     Some(Arc::new(GpuDetile {
         tiled_upload,
         tiled_ptr: tiled_ptr.cast::<u8>(),
@@ -1646,6 +1663,7 @@ fn make_gpu_detile(
         footprints: local_footprints,
         dispatches,
         in_copy_source: std::sync::atomic::AtomicBool::new(false),
+        budget_bytes: need,
     }))
 }
 
