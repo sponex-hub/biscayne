@@ -1497,9 +1497,9 @@ impl State {
         /// long (the world's first minutes: over 20,000 slots, which at the
         /// usual pace took three and a half minutes with the materials
         /// black) as much more as `CATCH_UP` in all allows.
-        const PER_FRAME: u64 = 192 << 20;
-        const PER_FRAME_CATCHING_UP: u64 = 512 << 20;
-        const LONG: u64 = 2_000;
+        const PER_FRAME: u64 = 256 << 20;
+        const PER_FRAME_CATCHING_UP: u64 = 768 << 20;
+        const LONG: u64 = 500;
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
@@ -1524,7 +1524,7 @@ impl State {
         let finding = std::time::Instant::now();
         host.texture_slots_remapped(frame);
         host.texture_sweep(heap, frame);
-        let (due, census) = host.texture_slots_due(frame, 4096);
+        let (due, census) = host.texture_slots_due(frame, 8192);
         HEAP_TEXTURE_PHASES[0].fetch_add(finding.elapsed().as_micros() as u64, Ordering::Relaxed);
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
