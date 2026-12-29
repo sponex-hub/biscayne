@@ -1154,23 +1154,57 @@ pub(crate) fn refresh_all(stagings: &[Arc<Staging>]) {
     crate::zone!("texture refreshes");
     let started = std::time::Instant::now();
     let mut read = 0;
-    // What the write watch and the guards settle needs nothing held.
-    let mut waiting: Vec<&Staging> = Vec::new();
-    for staging in stagings {
-        let whole = std::time::Instant::now();
-        match staging.refresh_timed(true) {
-            usize::MAX => waiting.push(staging),
-            n => read += n,
+    let spare = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 12);
+    // What the write watch and the guards settle needs nothing held: run in
+    // parallel when multiple textures are submitted so write-watched detiling
+    // does not stall the submitting thread.
+    let waiting: Vec<&Staging> = if stagings.len() <= 2 || spare <= 1 {
+        let mut waiting = Vec::new();
+        for staging in stagings {
+            let whole = std::time::Instant::now();
+            match staging.refresh_timed(true) {
+                usize::MAX => waiting.push(staging.as_ref()),
+                n => read += n,
+            }
+            REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, Relaxed);
         }
-        REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, Relaxed);
-    }
+        waiting
+    } else {
+        let threads = stagings.len().div_ceil(2).min(spare);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let total = std::sync::atomic::AtomicUsize::new(0);
+        let waiting = Mutex::new(Vec::new());
+        let work = || {
+            let mut local_wait = Vec::new();
+            while let Some(staging) = stagings.get(next.fetch_add(1, Relaxed)) {
+                let whole = std::time::Instant::now();
+                match staging.refresh_timed(true) {
+                    usize::MAX => local_wait.push(staging.as_ref()),
+                    n => {
+                        total.fetch_add(n, Relaxed);
+                    }
+                }
+                REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, Relaxed);
+            }
+            if !local_wait.is_empty() {
+                waiting.lock().unwrap_or_else(|e| e.into_inner()).extend(local_wait);
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                scope.spawn(work);
+            }
+            work();
+        });
+        read += total.load(Relaxed);
+        waiting.into_inner().unwrap_or_else(|e| e.into_inner())
+    };
     if !waiting.is_empty() {
         let held = std::time::Instant::now();
         let _mapped = waited(2, crate::watch::title_memory_reading);
         // The wait is every texture's, as it was when each took the lock.
         REFRESH_WAITS[3].fetch_add(held.elapsed().as_micros() as u64, Relaxed);
-        let spare = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 12);
-        let threads = waiting.len().div_ceil(4).min(spare);
+        let threads = waiting.len().min(spare);
         BATCHES[0].fetch_add(1, Relaxed);
         BATCHES[1].fetch_add(waiting.len() as u64, Relaxed);
         BATCHES[2].fetch_add(threads as u64, Relaxed);
