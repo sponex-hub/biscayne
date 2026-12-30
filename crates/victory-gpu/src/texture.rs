@@ -45,34 +45,144 @@ struct DetileDispatch {
 }
 
 /// GPU-side resources for compute-shader detiling of a large tiled 2D texture.
-struct GpuDetile {
+const DETILE_ARENA_LINEAR: u64 = 16 << 20;
+const DETILE_ARENA_TILED: u64 = 16 << 20;
+const DETILE_ARENA_TABLES: u64 = 2 << 20;
+const DETILE_ARENAS_MAX: usize = 4;
+
+struct DetileArena {
+    linear_gpu: ID3D12Resource,
+    linear_va: u64,
     tiled_upload: ID3D12Resource,
     tiled_ptr: *mut u8,
-    tiled_gpu: u64,
+    tiled_va: u64,
+    tables_upload: ID3D12Resource,
+    tables_ptr: *mut u8,
+    tables_va: u64,
+    linear_used: std::sync::atomic::AtomicU64,
+    tiled_used: std::sync::atomic::AtomicU64,
+    tables_used: std::sync::atomic::AtomicU64,
+    frame: std::sync::atomic::AtomicU64,
+    in_copy_source: std::sync::atomic::AtomicBool,
+}
+
+unsafe impl Send for DetileArena {}
+unsafe impl Sync for DetileArena {}
+
+static DETILE_ARENAS: Mutex<Vec<Arc<DetileArena>>> = Mutex::new(Vec::new());
+
+struct ActiveDetile {
+    arena: Arc<DetileArena>,
+    linear_off: u64,
+    tiled_off: u64,
+    tables_off: u64,
+}
+
+struct GpuDetile {
+    total: u64,
     tiled_size: usize,
-    _tables_upload: ID3D12Resource,
-    tables_gpu: u64,
-    linear_gpu: ID3D12Resource,
-    linear_gpu_va: u64,
+    table_bytes: Vec<u8>,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     dispatches: Vec<DetileDispatch>,
-    /// Tracks whether `linear_gpu` is already in `COPY_SOURCE` (true) or `COMMON` (false).
-    in_copy_source: std::sync::atomic::AtomicBool,
-    budget_bytes: u64,
+    active: Mutex<Option<ActiveDetile>>,
 }
 
-impl Drop for GpuDetile {
-    fn drop(&mut self) {
-        GPU_DETILE_BYTES.fetch_sub(self.budget_bytes, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-// SAFETY: GPU resources and mapped upload pointer are written under `Staging::last`
-// lock before submission and read by the GPU on `host.queue`.
 unsafe impl Send for GpuDetile {}
 unsafe impl Sync for GpuDetile {}
 
 static PENDING_DETILES: Mutex<Vec<Arc<GpuDetile>>> = Mutex::new(Vec::new());
+
+fn alloc_detile_slice(
+    host: &crate::host::Host,
+    linear_bytes: u64,
+    tiled_bytes: u64,
+    tables_bytes: u64,
+) -> Option<ActiveDetile> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let lin = linear_bytes.next_multiple_of(512);
+    let til = tiled_bytes.next_multiple_of(256);
+    let tab = tables_bytes.next_multiple_of(256);
+    if lin == 0 || lin > DETILE_ARENA_LINEAR || til > DETILE_ARENA_TILED || tab > DETILE_ARENA_TABLES {
+        return None;
+    }
+    let frame = crate::frame::current();
+    let pool = DETILE_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    for arena in pool.iter() {
+        if Arc::strong_count(arena) > 1 && arena.frame.load(Relaxed) == frame {
+            let lo = arena.linear_used.load(Relaxed);
+            let to = arena.tiled_used.load(Relaxed);
+            let bo = arena.tables_used.load(Relaxed);
+            if lo + lin <= DETILE_ARENA_LINEAR && to + til <= DETILE_ARENA_TILED && bo + tab <= DETILE_ARENA_TABLES {
+                arena.linear_used.store(lo + lin, Relaxed);
+                arena.tiled_used.store(to + til, Relaxed);
+                arena.tables_used.store(bo + tab, Relaxed);
+                return Some(ActiveDetile { arena: arena.clone(), linear_off: lo, tiled_off: to, tables_off: bo });
+            }
+        }
+    }
+    for arena in pool.iter() {
+        if Arc::strong_count(arena) == 1 {
+            arena.linear_used.store(lin, Relaxed);
+            arena.tiled_used.store(til, Relaxed);
+            arena.tables_used.store(tab, Relaxed);
+            arena.frame.store(frame, Relaxed);
+            return Some(ActiveDetile { arena: arena.clone(), linear_off: 0, tiled_off: 0, tables_off: 0 });
+        }
+    }
+    if pool.len() >= DETILE_ARENAS_MAX {
+        return None;
+    }
+    drop(pool);
+    let make_buf = |heap_type: D3D12_HEAP_TYPE, size: u64, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| -> Option<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe {
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res).ok()?;
+        }
+        res
+    };
+    let linear_gpu = make_buf(D3D12_HEAP_TYPE_DEFAULT, DETILE_ARENA_LINEAR, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)?;
+    let tiled_upload = make_buf(D3D12_HEAP_TYPE_UPLOAD, DETILE_ARENA_TILED, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+    let tables_upload = make_buf(D3D12_HEAP_TYPE_UPLOAD, DETILE_ARENA_TABLES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+    let mut tiled_ptr = std::ptr::null_mut();
+    let mut tables_ptr = std::ptr::null_mut();
+    unsafe {
+        tiled_upload.Map(0, None, Some(&mut tiled_ptr)).ok()?;
+        tables_upload.Map(0, None, Some(&mut tables_ptr)).ok()?;
+    }
+    let (linear_va, tiled_va, tables_va) = unsafe {
+        (linear_gpu.GetGPUVirtualAddress(), tiled_upload.GetGPUVirtualAddress(), tables_upload.GetGPUVirtualAddress())
+    };
+    let arena = Arc::new(DetileArena {
+        linear_gpu,
+        linear_va,
+        tiled_upload,
+        tiled_ptr: tiled_ptr.cast::<u8>(),
+        tiled_va,
+        tables_upload,
+        tables_ptr: tables_ptr.cast::<u8>(),
+        tables_va,
+        linear_used: std::sync::atomic::AtomicU64::new(lin),
+        tiled_used: std::sync::atomic::AtomicU64::new(til),
+        tables_used: std::sync::atomic::AtomicU64::new(tab),
+        frame: std::sync::atomic::AtomicU64::new(frame),
+        in_copy_source: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut pool = DETILE_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    pool.push(arena.clone());
+    Some(ActiveDetile { arena, linear_off: 0, tiled_off: 0, tables_off: 0 })
+}
 
 fn gpu_detile_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -614,10 +724,27 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
     crate::list::ensure_state(list, resource, COPY_DEST);
     // The staging buffer lives as long as `staging`, which the deferred
     // refresh below holds until the list is reset.
+    let active_guard = staging.gpu.as_ref().and_then(|gd| {
+        let mut g = gd.active.lock().unwrap_or_else(|e| e.into_inner());
+        g.take()
+    });
+    let gpu_footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>;
     let (src_res, src_footprints): (&ID3D12Resource, &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT]) =
-        match &staging.gpu {
-            Some(gd) => (&gd.linear_gpu, &gd.footprints),
-            None => (&staging.buffer, &staging.footprints),
+        match (&staging.gpu, &active_guard) {
+            (Some(gd), Some(act)) => {
+                gpu_footprints = gd
+                    .footprints
+                    .iter()
+                    .map(|fp| {
+                        let mut f = *fp;
+                        f.Offset += act.linear_off;
+                        f
+                    })
+                    .collect();
+                list.keep(&act.arena.linear_gpu);
+                (&act.arena.linear_gpu, &gpu_footprints)
+            }
+            _ => (&staging.buffer, &staging.footprints),
         };
     for (i, footprint) in src_footprints.iter().enumerate() {
         #[cfg(feature = "diagnostics")]
@@ -959,13 +1086,15 @@ impl Staging {
         }
         if let Some(gd) = &self.gpu
             && tiled.len() <= gd.tiled_size
+            && let Some(host) = crate::host::host()
+            && let Some(act) = alloc_detile_slice(host, gd.total, tiled.len() as u64, gd.table_bytes.len() as u64)
         {
-            // Fast sequential memcpy into GPU-readable upload buffer; the RTX
-            // compute shader detiles all mips in parallel right before CopyTextureRegion.
-            // SAFETY: `gd.tiled_ptr` is mapped for `gd.tiled_size >= tiled.len()` bytes.
+            // SAFETY: `act.arena` has space at `tiled_off` and `tables_off` for this slice.
             unsafe {
-                std::ptr::copy_nonoverlapping(tiled.as_ptr(), gd.tiled_ptr, tiled.len());
+                std::ptr::copy_nonoverlapping(tiled.as_ptr(), act.arena.tiled_ptr.add(act.tiled_off as usize), tiled.len());
+                std::ptr::copy_nonoverlapping(gd.table_bytes.as_ptr(), act.arena.tables_ptr.add(act.tables_off as usize), gd.table_bytes.len());
             }
+            *gd.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(act);
             PENDING_DETILES
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1323,7 +1452,7 @@ fn flush_gpu_detiles() {
         fence: ID3D12Fence,
         values: [u64; 4],
         next: u64,
-        kept: [Vec<Arc<GpuDetile>>; 4],
+        kept: [Vec<Arc<DetileArena>>; 4],
     }
     // SAFETY: D3D12 command objects used exclusively under `RING` mutex.
     unsafe impl Send for Ring {}
@@ -1385,16 +1514,24 @@ fn flush_gpu_detiles() {
         ring.list.SetComputeRootSignature(root);
         ring.list.SetPipelineState(pso);
 
+        let mut kept_arenas: Vec<Arc<DetileArena>> = Vec::new();
+        let mut transitioned: Vec<Arc<DetileArena>> = Vec::new();
         for gd in &pending {
-            let before = if gd.in_copy_source.load(Relaxed) {
-                D3D12_RESOURCE_STATE_COPY_SOURCE
-            } else {
-                D3D12_RESOURCE_STATE_COMMON
-            };
-            let to_uav = crate::host::transition(&gd.linear_gpu, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            ring.list.Barred(&[to_uav]);
-            ring.list.SetComputeRootShaderResourceView(1, gd.tiled_gpu);
-            ring.list.SetComputeRootUnorderedAccessView(3, gd.linear_gpu_va);
+            let guard = gd.active.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(act) = guard.as_ref() else { continue };
+            if !transitioned.iter().any(|a| Arc::ptr_eq(a, &act.arena)) {
+                let before = if act.arena.in_copy_source.load(Relaxed) {
+                    D3D12_RESOURCE_STATE_COPY_SOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_COMMON
+                };
+                let to_uav = crate::host::transition(&act.arena.linear_gpu, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                ring.list.Barred(&[to_uav]);
+                transitioned.push(act.arena.clone());
+                kept_arenas.push(act.arena.clone());
+            }
+            ring.list.SetComputeRootShaderResourceView(1, act.arena.tiled_va + act.tiled_off);
+            ring.list.SetComputeRootUnorderedAccessView(3, act.arena.linear_va + act.linear_off);
             for d in &gd.dispatches {
                 let consts: [u32; 8] = [
                     d.base_off,
@@ -1407,16 +1544,18 @@ fn flush_gpu_detiles() {
                     d.tiled_len,
                 ];
                 ring.list.SetComputeRoot32BitConstants(0, 8, consts.as_ptr().cast(), 0);
-                ring.list.SetComputeRootShaderResourceView(2, gd.tables_gpu + d.tables_off);
+                ring.list.SetComputeRootShaderResourceView(2, act.arena.tables_va + act.tables_off + d.tables_off);
                 ring.list.Dispatch(d.width.div_ceil(8), d.height.div_ceil(8), 1);
             }
+        }
+        for arena in &transitioned {
             let to_copy = crate::host::transition(
-                &gd.linear_gpu,
+                &arena.linear_gpu,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             );
             ring.list.Barred(&[to_copy]);
-            gd.in_copy_source.store(true, Relaxed);
+            arena.in_copy_source.store(true, Relaxed);
         }
 
         if ring.list.Close().is_err() {
@@ -1427,7 +1566,7 @@ fn flush_gpu_detiles() {
         let sig = ring.next;
         ring.next += 1;
         ring.values[slot] = sig;
-        ring.kept[slot] = pending;
+        ring.kept[slot] = kept_arenas;
         let _ = h.queue.Signal(&ring.fence, sig);
     }
 }
@@ -1517,13 +1656,8 @@ fn upload_memory(total: u64) -> Option<(ID3D12Resource, *mut u8, u64, Option<Pie
     Some((b.buffer.clone(), b.data as *mut u8, offset, Some(Piece { block, offset, len })))
 }
 
-static GPU_DETILE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-const GPU_DETILE_BUDGET: u64 = 128 << 20; // cap GPU detile buffers at 128 MiB total
-
-/// Builds GPU compute-detile resources for large tiled 2D textures (>= 256 KiB),
-/// capped at 128 MiB total so 8 GB VRAM is never pressured.
 fn make_gpu_detile(
-    host: &crate::host::Host,
+    _host: &crate::host::Host,
     layout: &victory_formats::texture::Layout,
     footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
     base: u64,
@@ -1533,17 +1667,13 @@ fn make_gpu_detile(
     drop: u32,
     tiled_size: usize,
 ) -> Option<Arc<GpuDetile>> {
-    use std::sync::atomic::Ordering::Relaxed;
     if !gpu_detile_on()
         || tiled_size < 262_144
-        || tiled_size > 32 * 1024 * 1024
+        || total > DETILE_ARENA_LINEAR
+        || (tiled_size as u64) > DETILE_ARENA_TILED
         || layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR
         || crate::host::detile_pipeline().is_none()
     {
-        return None;
-    }
-    let need = total.saturating_add(tiled_size as u64);
-    if GPU_DETILE_BYTES.load(Relaxed).saturating_add(need) > GPU_DETILE_BUDGET {
         return None;
     }
     let mips_per_slice = host_mips.checked_sub(host_first)?;
@@ -1587,83 +1717,16 @@ fn make_gpu_detile(
             tiled_len: u32::try_from(tiled_size).ok()?,
         });
     }
-    if table_bytes.is_empty() || dispatches.is_empty() {
+    if table_bytes.is_empty() || dispatches.is_empty() || (table_bytes.len() as u64) > DETILE_ARENA_TABLES {
         return None;
     }
-    let make_buf = |heap_type: D3D12_HEAP_TYPE, size: u64, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| -> Option<ID3D12Resource> {
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: heap_type,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.next_multiple_of(256),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: flags,
-            ..Default::default()
-        };
-        let mut res: Option<ID3D12Resource> = None;
-        // SAFETY: plain buffer creation on live device.
-        unsafe {
-            host.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)
-                .ok()?;
-        }
-        res
-    };
-    let tiled_upload = make_buf(
-        D3D12_HEAP_TYPE_UPLOAD,
-        tiled_size as u64,
-        D3D12_RESOURCE_FLAG_NONE,
-        D3D12_RESOURCE_STATE_GENERIC_READ,
-    )?;
-    let tables_upload = make_buf(
-        D3D12_HEAP_TYPE_UPLOAD,
-        table_bytes.len() as u64,
-        D3D12_RESOURCE_FLAG_NONE,
-        D3D12_RESOURCE_STATE_GENERIC_READ,
-    )?;
-    let linear_gpu = make_buf(
-        D3D12_HEAP_TYPE_DEFAULT,
-        total,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_COMMON,
-    )?;
-    let mut tiled_ptr = std::ptr::null_mut();
-    let mut tables_ptr = std::ptr::null_mut();
-    // SAFETY: mapping upload buffers we just created.
-    unsafe {
-        tiled_upload.Map(0, None, Some(&mut tiled_ptr)).ok()?;
-        tables_upload.Map(0, None, Some(&mut tables_ptr)).ok()?;
-        std::ptr::copy_nonoverlapping(table_bytes.as_ptr(), tables_ptr.cast::<u8>(), table_bytes.len());
-        tables_upload.Unmap(0, None);
-    }
-    // SAFETY: live buffers.
-    let (tiled_gpu, tables_gpu, linear_gpu_va) = unsafe {
-        (
-            tiled_upload.GetGPUVirtualAddress(),
-            tables_upload.GetGPUVirtualAddress(),
-            linear_gpu.GetGPUVirtualAddress(),
-        )
-    };
-    GPU_DETILE_BYTES.fetch_add(need, Relaxed);
     Some(Arc::new(GpuDetile {
-        tiled_upload,
-        tiled_ptr: tiled_ptr.cast::<u8>(),
-        tiled_gpu,
+        total,
         tiled_size,
-        _tables_upload: tables_upload,
-        tables_gpu,
-        linear_gpu,
-        linear_gpu_va,
+        table_bytes,
         footprints: local_footprints,
         dispatches,
-        in_copy_source: std::sync::atomic::AtomicBool::new(false),
-        budget_bytes: need,
+        active: Mutex::new(None),
     }))
 }
 
