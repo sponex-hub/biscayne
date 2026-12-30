@@ -26,13 +26,13 @@ pub(crate) fn presented_count() -> u64 {
     FG_PRESENTED.load(Ordering::Relaxed)
 }
 
-/// Configured mode: `0` = off, `1` = adaptive (default), `2..=8` = fixed multiplier.
+/// Configured mode: `0` = off (default), `1` = adaptive, `2..=8` = fixed multiplier.
 pub(crate) fn mode() -> u32 {
     static MODE: OnceLock<u32> = OnceLock::new();
     *MODE.get_or_init(|| {
         match std::env::var("VICTORY_FRAME_GEN").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
-            Some(0) => 0,
-            Some(1) | None => 1,
+            Some(0) | None => 0,
+            Some(1) => 1,
             Some(n) => n.clamp(2, 8),
         }
     })

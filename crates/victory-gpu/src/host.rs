@@ -7735,6 +7735,16 @@ impl Host {
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
     /// not fit on the card).
+    pub(crate) fn adapter_info(&self) -> Option<(u64, (u32, i32))> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: plain DXGI adapter query.
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        Some((
+            desc.DedicatedVideoMemory as u64,
+            (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart),
+        ))
+    }
+
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();

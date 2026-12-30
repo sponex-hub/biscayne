@@ -70,6 +70,8 @@ mod upscale;
 #[cfg(windows)]
 mod frame_gen;
 #[cfg(windows)]
+mod cardheld;
+#[cfg(windows)]
 mod fps_overlay;
 
 #[cfg(windows)]

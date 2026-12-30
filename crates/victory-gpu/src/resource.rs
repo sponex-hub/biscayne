@@ -1389,10 +1389,14 @@ pub(crate) fn room() -> bool {
     // Placed textures nothing holds any more give their ranges back here
     // too: with no room nothing is placed, which is where else it is done.
     sweep_leaving();
+    crate::cardheld::start();
     match crate::host::host().and_then(|h| h.video_memory()) {
         // What is free in the texture heaps is room, though the system
         // counts it as in use.
-        Some([budget, used, ..]) => used.saturating_sub(HEAP_FREE.load(Relaxed)) < budget / 10 * 9,
+        Some([budget, used, ..]) => {
+            let eff_budget = crate::cardheld::budget_with_room(budget, crate::cardheld::room());
+            used.saturating_sub(HEAP_FREE.load(Relaxed)) < eff_budget / 10 * 9
+        }
         None => filled < WITHOUT_BUDGET,
     }
 }
