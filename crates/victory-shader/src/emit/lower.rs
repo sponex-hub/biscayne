@@ -24,6 +24,9 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+/// DXR 1.1 inline RayQuery lowering (`VICTORY_DXR=1`).
+#[path = "rayquery.rs"]
+pub(super) mod rayquery;
 
 type Why = &'static str;
 
