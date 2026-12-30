@@ -1399,7 +1399,7 @@ fn record_overlay(
         list.SetGraphicsRootSignature(&root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        list.SetGraphicsRoot32BitConstants(1, 6, sizes.as_ptr().cast(), 0);
+        list.SetGraphicsRoot32BitConstants(1, 4, sizes.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
