@@ -177,9 +177,76 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// Per-lowering reverse index of phi and instruction readers of each IR value,
+/// plus the descriptor-taking sites that consume each descriptor load.
+struct Readers {
+    phis: HashMap<Value, Vec<Value>>,
+    insts: HashMap<Value, Vec<Site>>,
+    taken: HashMap<Site, HashSet<Site>>,
+}
+
+impl Readers {
+    fn of(p: &Program, res: &Resources) -> Self {
+        let mut r = Readers {
+            phis: HashMap::new(),
+            insts: HashMap::new(),
+            taken: HashMap::new(),
+        };
+        for (b, block) in p.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                for &a in &phi.args {
+                    r.phis.entry(a).or_default().push(phi.value);
+                }
+            }
+            for (i, at) in block.insts.iter().enumerate() {
+                for &(_, v) in &at.reads {
+                    r.insts.entry(v).or_default().push((b, i));
+                }
+            }
+        }
+        for d in &res.descriptors {
+            for leaf in d.source.leaves() {
+                if let Source::Loaded { load, .. } | Source::Fetched { load, .. } = leaf {
+                    r.taken.entry(*load).or_default().insert(d.site);
+                }
+            }
+        }
+        r
+    }
+}
+
+/// Whether any dword written by the descriptor load at `site` reaches a
+/// non-descriptor-taking instruction operand (transitively through phis).
+fn descriptor_read_as_numbers(p: &Program, r: &Readers, site: Site, inst: &Inst) -> bool {
+    let mut values: HashSet<Value> = inst.writes.iter().map(|w| w.1).collect();
+    let mut work: Vec<Value> = values.iter().copied().collect();
+    while let Some(v) = work.pop() {
+        for &phi in r.phis.get(&v).into_iter().flatten() {
+            if values.insert(phi) {
+                work.push(phi);
+            }
+        }
+    }
+    let none = HashSet::new();
+    let takes = r.taken.get(&site).unwrap_or(&none);
+    values
+        .iter()
+        .flat_map(|v| r.insts.get(v).into_iter().flatten())
+        .any(|&(b, i)| {
+            let at = &p.blocks[b].insts[i];
+            !takes.contains(&(b, i)) && {
+                let operands = crate::ir::operand_reads(p, at);
+                at.reads
+                    .iter()
+                    .any(|r| values.contains(&r.1) && operands.contains(&r.0))
+            }
+        })
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
+    readers: Readers,
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
@@ -1484,6 +1551,7 @@ impl<'a> Lower<'a> {
         Lower {
             s,
             x,
+            readers: Readers::of(p, x.res),
             bad,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
@@ -5523,6 +5591,10 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn read_as_numbers(&self, site: Site, inst: &Inst) -> bool {
+        descriptor_read_as_numbers(self.x.p, &self.readers, site, inst)
+    }
+
     /// A descriptor load (`s_load_dword*` from a table or heap) whose dwords
     /// the code also reads as numbers: the console compiler computes sizes
     /// from descriptor bits (an image's width, height, depth, levels; a
@@ -5589,7 +5661,59 @@ impl<'a> Lower<'a> {
                 .find_map(|(s, _)| use_of(*s))
         };
         let use_at = use_of(site).or_else(twin);
-        let Some((at, first)) = use_at else {
+        let (first, src, props, image, uav, used) = if let Some((at, first)) = use_at {
+            let src = Source::Loaded { load: site, first };
+            let used = self.used_kind(&src);
+            let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
+            let un = ui.name();
+            let uav = un.contains("store")
+                || un.contains("atomic")
+                || used.is_some_and(|u| u.kind == ResourceType::Uav);
+            let u = if uav { 0x1000 } else { 0 };
+            let (props, image) = match &ui.fields {
+                // A ray-tracing structure in a buffer of the host: read raw.
+                Fields::Image { .. } if un.starts_with("image_bvh") => ((11, 0), None),
+                Fields::Image { dim, .. } => {
+                    let kind = match dim {
+                        0 => 1,
+                        1 => 2,
+                        2 => 4,
+                        4 => 6,
+                        5 => 7,
+                        _ => return Err("an image dimension (cube or MSAA)"),
+                    };
+                    ((kind | u, 0x409), Some(kind))
+                }
+                Fields::Buffer { idxen, format, .. } => {
+                    let stride = used.map_or(0, |u| u.stride);
+                    let props = if un.starts_with("buffer_load_format")
+                        || un.starts_with("buffer_store_format")
+                    {
+                        (10 | u, 0x409)
+                    } else if *idxen && format.is_none() && stride >= 4 && stride.is_multiple_of(4) {
+                        (12 | u, stride)
+                    } else {
+                        (11 | u, 0)
+                    };
+                    if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
+                        self.stale.extend(inst.writes.iter().map(|w| w.1));
+                        return Err("a constant buffer's descriptor read as data");
+                    }
+                    (props, None)
+                }
+                // Read by scalar buffer loads alone: the raw view `smem` reads it through.
+                Fields::Smem { .. } if used.is_some_and(|u| u.kind == ResourceType::Srv) => {
+                    ((11, 0), None)
+                }
+                // A constant buffer: nothing of its descriptor is a number.
+                Fields::Smem { .. } => {
+                    self.stale.extend(inst.writes.iter().map(|w| w.1));
+                    return Err("a constant buffer's descriptor read as data");
+                }
+                _ => return Err("a scalar memory read as data"),
+            };
+            (first, src, props, image, uav, used)
+        } else {
             // A descriptor kept per lane in VGPRs (`Resources::lane_copied`): the code only
             // copies its dwords and compares them, lane against first lane, and every load
             // that reaches those lanes reads one address. Each dword stands in as its place
@@ -5637,57 +5761,24 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            return Err("a descriptor read only as data");
-        };
-        let src = Source::Loaded { load: site, first };
-        let used = self.used_kind(&src);
-        let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
-        let un = ui.name();
-        let uav = un.contains("store")
-            || un.contains("atomic")
-            || used.is_some_and(|u| u.kind == ResourceType::Uav);
-        let u = if uav { 0x1000 } else { 0 };
-        let (props, image) = match &ui.fields {
-            // A ray-tracing structure in a buffer of the host: read raw.
-            Fields::Image { .. } if un.starts_with("image_bvh") => ((11, 0), None),
-            Fields::Image { dim, .. } => {
-                let kind = match dim {
-                    0 => 1,
-                    1 => 2,
-                    2 => 4,
-                    4 => 6,
-                    5 => 7,
-                    _ => return Err("an image dimension (cube or MSAA)"),
-                };
-                ((kind | u, 0x409), Some(kind))
-            }
-            Fields::Buffer { idxen, format, .. } => {
-                let stride = used.map_or(0, |u| u.stride);
-                let props = if un.starts_with("buffer_load_format")
-                    || un.starts_with("buffer_store_format")
-                {
-                    (10 | u, 0x409)
-                } else if *idxen && format.is_none() && stride >= 4 && stride.is_multiple_of(4) {
-                    (12 | u, stride)
-                } else {
-                    (11 | u, 0)
-                };
-                if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
-                    self.stale.extend(inst.writes.iter().map(|w| w.1));
-                    return Err("a constant buffer's descriptor read as data");
+            // When the dwords only flow (possibly through phis) to descriptor-taking
+            // instructions and are never read as numeric operands, no host view handle
+            // is needed.
+            if !self.read_as_numbers(site, inst) {
+                for w in &inst.writes {
+                    self.vals.insert(w.1, Val::Missing(OTHER));
+                    self.stale.insert(w.1);
                 }
-                (props, None)
+                return Ok(());
             }
-            // Read by scalar buffer loads alone: the raw view `smem` reads it through.
-            Fields::Smem { .. } if used.is_some_and(|u| u.kind == ResourceType::Srv) => {
-                ((11, 0), None)
+            // An 8-dword SRV descriptor read for its image dimensions without a sample
+            // or load instruction: query the host 2D SRV for its size bits.
+            let src = Source::Loaded { load: site, first: 0 };
+            let used = self.used_kind(&src);
+            if count != 8 || used.is_some_and(|u| u.kind != ResourceType::Srv) {
+                return Err("a descriptor read only as data");
             }
-            // A constant buffer: nothing of its descriptor is a number.
-            Fields::Smem { .. } => {
-                self.stale.extend(inst.writes.iter().map(|w| w.1));
-                return Err("a constant buffer's descriptor read as data");
-            }
-            _ => return Err("a scalar memory read as data"),
+            (0, src, (2, 0x409), Some(2), false, used)
         };
         let h = self.handle(site, &src, false, props)?;
         let c = self.cur;
@@ -11503,5 +11594,55 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    #[test]
+    fn descriptor_read_only_as_data_cases_lower() {
+        // 1. A 4-dword descriptor loaded from a table with no resource/sampler use
+        // and never read as numeric operands lowers without failing.
+        let unused_load = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+            S_ENDPGM,
+        ];
+        let layout = vec![root(RootType::Table, 0, 0)];
+        let srv4 = vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }];
+        lower_with(&unused_load, layout.clone(), srv4).unwrap();
+
+        // 2. An 8-dword SRV descriptor read as numbers (e.g. image size bits in
+        // dword 2) without an image_sample/load instruction lowers via the 2D SRV
+        // getDimensions fallback.
+        let measured_srv = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF40C_0202,
+            0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], null
+            0x7E02_020A, // v_mov_b32 v1, s10
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let srv8 = vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        }];
+        lower_with(&measured_srv, layout, srv8).unwrap();
     }
 }

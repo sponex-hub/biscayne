@@ -2233,7 +2233,8 @@ struct Deferred {
     planned_fills: std::collections::HashMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
     /// GPU copies to emit in the list's prelude for [`planned_fills`].
     card_fills: Vec<CardFill>,
-    uploads: Vec<ID3D12Resource>,
+    /// `(buffer, mapped_ptr, size, card)` held until the list is reset.
+    uploads: Vec<(ID3D12Resource, usize, u64, bool)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -2260,11 +2261,11 @@ struct Deferred {
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
-    fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
+    fn hold_upload(&mut self, buffer: ID3D12Resource, data: *mut u8, size: u64, card: bool) {
         ALIVE[6].fetch_add(1, Ordering::Relaxed);
         ALIVE[7].fetch_add(size, Ordering::Relaxed);
         self.upload_bytes += size;
-        self.uploads.push(buffer);
+        self.uploads.push((buffer, data as usize, size, card));
     }
 }
 
@@ -5963,9 +5964,9 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let (buffer, data) = host.upload_buffer(size)?;
+        let (buffer, data) = host.shared_buffer(size)?;
         name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        self.deferred().hold_upload(buffer.clone(), data, size, true);
         Some((buffer, data))
     }
 
@@ -5976,11 +5977,11 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
+            let (buffer, data) = host.shared_buffer(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            self.deferred().hold_upload(buffer, len);
+            self.deferred().hold_upload(buffer, data, len, true);
             return Some((gpu, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
@@ -6004,16 +6005,27 @@ impl HostList {
         Some((gpu + at, (data + at as usize) as *mut u8))
     }
 
-    /// Returns the scratch chunk buffer and offset holding `[dst, dst + len)`
-    /// if it is GPU-accessible (`card`).
+    /// Returns the scratch chunk or upload buffer and offset holding
+    /// `[dst, dst + len)` if it is GPU-accessible (`card`).
     fn fill_chunk(&self, dst: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
-        let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        for (chunk, size) in &s.chunks {
-            if chunk.card
-                && dst >= chunk.data
-                && dst.checked_add(len).is_some_and(|end| end <= chunk.data + *size as usize)
+        {
+            let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            for (chunk, size) in &s.chunks {
+                if chunk.card
+                    && dst >= chunk.data
+                    && dst.checked_add(len).is_some_and(|end| end <= chunk.data + *size as usize)
+                {
+                    return Some((chunk.buffer.clone(), (dst - chunk.data) as u64));
+                }
+            }
+        }
+        let deferred = self.deferred();
+        for (buffer, data, size, card) in &deferred.uploads {
+            if *card
+                && dst >= *data
+                && dst.checked_add(len).is_some_and(|end| end <= *data + *size as usize)
             {
-                return Some((chunk.buffer.clone(), (dst - chunk.data) as u64));
+                return Some((buffer.clone(), (dst - *data) as u64));
             }
         }
         None
@@ -6532,12 +6544,38 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// The kernel's read from a process's memory, `(process, address,
+    /// bytes, length, read out)`: an NTSTATUS, negative when a page of
+    /// the range is not there or not readable.
+    fn NtReadVirtualMemory(
+        process: *mut std::ffi::c_void,
+        base: *const std::ffi::c_void,
+        buffer: *mut std::ffi::c_void,
+        size: usize,
+        read: *mut usize,
+    ) -> i32;
+}
+
+fn direct_reads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_READS").is_none_or(|v| v != "0"))
+}
+
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0;
+    if direct_reads() {
+        // SAFETY: the destination is mapped writable memory of `len` bytes; the
+        // kernel checks the source.
+        return unsafe {
+            NtReadVirtualMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) >= 0
+        };
+    }
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
     unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 }

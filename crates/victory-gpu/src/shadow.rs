@@ -77,6 +77,10 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Offset in `buffer` when sub-allocated from a [`DirectSlab`].
+    slab_offset: u64,
+    /// `(slab_index, offset, aligned_size)` to return on drop.
+    slab_slice: Option<(usize, u64, u64)>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1396,6 +1400,9 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if let Some((slab_idx, offset, size)) = self.slab_slice.take() {
+            direct_slab_free(slab_idx, offset, size);
+        }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -1675,7 +1682,7 @@ impl Shadow {
 
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start + self.place.as_ref().map_or(0, |place| place.1)
+        address - self.start + self.place.as_ref().map_or(self.slab_offset, |place| place.1)
     }
 
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
@@ -1728,6 +1735,8 @@ impl Shadow {
             card: None,
             window: false,
             place: None,
+            slab_offset: 0,
+            slab_slice: None,
         }
     }
 
@@ -2796,6 +2805,75 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, true)
 }
 
+const DIRECT_SLAB_BYTES: u64 = 4 << 20;
+const DIRECT_MAX_SLICE: u64 = 48 << 10;
+const DIRECT_ALIGN: u64 = 1536;
+
+struct Slab {
+    buffer: ID3D12Resource,
+    data: usize,
+    gpu: u64,
+    free: Vec<(u64, u64)>,
+}
+
+static DIRECT_SLABS: Mutex<Vec<Slab>> = Mutex::new(Vec::new());
+
+fn direct_slab_alloc(len: u64) -> Option<(ID3D12Resource, *mut u8, u64, (usize, u64, u64))> {
+    let size = len.max(1).next_multiple_of(DIRECT_ALIGN);
+    if size > DIRECT_SLAB_BYTES {
+        return None;
+    }
+    {
+        let mut slabs = DIRECT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        for (slab_idx, slab) in slabs.iter_mut().enumerate() {
+            if let Some(pos) = slab.free.iter().position(|&(_, flen)| flen >= size) {
+                let (off, flen) = slab.free[pos];
+                if flen == size {
+                    slab.free.remove(pos);
+                } else {
+                    slab.free[pos] = (off + size, flen - size);
+                }
+                let ptr = (slab.data + off as usize) as *mut u8;
+                // SAFETY: `ptr` points to `size` bytes inside the persistent slab mapping.
+                unsafe { std::ptr::write_bytes(ptr, 0, size as usize) };
+                return Some((slab.buffer.clone(), ptr, slab.gpu + off, (slab_idx, off, size)));
+            }
+        }
+    }
+    let (buffer, data) = host()?.shared_buffer(DIRECT_SLAB_BYTES)?;
+    crate::host::name(&buffer, || "shadow direct slab".into());
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut slabs = DIRECT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    let slab_idx = slabs.len();
+    slabs.push(Slab {
+        buffer: buffer.clone(),
+        data: data as usize,
+        gpu,
+        free: vec![(size, DIRECT_SLAB_BYTES - size)],
+    });
+    // SAFETY: `data` points to `size` bytes inside the newly mapped slab.
+    unsafe { std::ptr::write_bytes(data, 0, size as usize) };
+    Some((buffer, data, gpu, (slab_idx, 0, size)))
+}
+
+fn direct_slab_free(slab_idx: usize, offset: u64, size: u64) {
+    let mut slabs = DIRECT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(slab) = slabs.get_mut(slab_idx) else {
+        return;
+    };
+    let pos = slab.free.partition_point(|&(off, _)| off < offset);
+    slab.free.insert(pos, (offset, size));
+    if pos + 1 < slab.free.len() && slab.free[pos].0 + slab.free[pos].1 == slab.free[pos + 1].0 {
+        slab.free[pos].1 += slab.free[pos + 1].1;
+        slab.free.remove(pos + 1);
+    }
+    if pos > 0 && slab.free[pos - 1].0 + slab.free[pos - 1].1 == slab.free[pos].0 {
+        slab.free[pos - 1].1 += slab.free[pos].1;
+        slab.free.remove(pos);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct MakeKey {
     start: u64,
@@ -2911,6 +2989,14 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let big = cards() && size >= card_limits().0 && crate::inplace::level() < 3;
         let shadow = if !big && let Some(placed) = crate::inplace::place_for(key.0, buf_len, false) {
             Arc::new(Shadow::placed(placed, key.0, buf_len, false))
+        } else if !big
+            && buf_len <= DIRECT_MAX_SLICE
+            && let Some((buffer, data, gpu, slice)) = direct_slab_alloc(buf_len)
+        {
+            let mut shadow = Shadow::new(buffer, data, gpu, key.0, buf_len);
+            shadow.slab_offset = slice.1;
+            shadow.slab_slice = Some(slice);
+            Arc::new(shadow)
         } else {
             let (buffer, data) = host()?.shared_buffer(size)?;
             crate::host::name(&buffer, || format!("title buffer {:#x}+{buf_len:#x}", key.0));
