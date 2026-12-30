@@ -2835,60 +2835,9 @@ fn read_under_flights(what: &str, from: usize, len: usize, written: &[(usize, us
 
 /// Plans GPU-side prelude copies for `Step::Fill`s whose source overlaps
 /// `written` (ranges flights' shaders may write), avoiding CPU settles.
-fn plan_card_order(runs: &[&HostList], written: &[(usize, usize)]) {
-    let mut cpu_written: Vec<(usize, usize)> = Vec::new();
-    let mut unknown_write = false;
-    for list in runs {
-        let mut candidates: Vec<(usize, usize, usize, usize)> = Vec::new();
-        {
-            let deferred = list.deferred();
-            for (idx, step) in deferred.copies.iter().enumerate() {
-                match step {
-                    &Step::Copy(dst, _, len) => {
-                        cpu_written.push((dst, dst + len));
-                    }
-                    Step::Run(_) => {
-                        unknown_write = true;
-                    }
-                    &Step::Fill(dst, src, len) if !unknown_write && len > 0 => {
-                        if !touches(written, src, src + len) {
-                            continue;
-                        }
-                        if cpu_written.iter().any(|&(a, b)| a < src + len && b > src) {
-                            continue;
-                        }
-                        candidates.push((idx, dst, src, len));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let mut fills = Vec::new();
-        let mut planned = std::collections::HashMap::new();
-        for (idx, dst, src, len) in candidates {
-            let Some((chunk_buf, chunk_off)) = list.fill_chunk(dst, len) else {
-                continue;
-            };
-            let Some(shadow) = crate::shadow::find(src as u64, len as u64) else {
-                continue;
-            };
-            let (s_start, s_end) = shadow.span();
-            if (src as u64) < s_start || (src as u64 + len as u64) > s_end {
-                continue;
-            }
-            planned.insert(idx, shadow.clone());
-            fills.push(CardFill {
-                dst: chunk_buf,
-                dst_offset: chunk_off,
-                shadow,
-                src,
-                len,
-            });
-        }
-        let mut deferred = list.deferred();
-        deferred.card_fills = fills;
-        deferred.planned_fills = planned;
-    }
+fn plan_card_order(runs: &[&HostList], _written: &[(usize, usize)]) {
+    // `CopyBufferRegion` into `D3D12_HEAP_TYPE_UPLOAD` is invalid in D3D12.
+    clear_card_order(runs);
 }
 
 fn clear_card_order(runs: &[&HostList]) {

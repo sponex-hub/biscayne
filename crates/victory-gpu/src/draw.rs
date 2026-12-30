@@ -1358,7 +1358,7 @@ impl State {
             .entry(std::ptr::from_ref(host) as usize)
             .or_insert_with(|| (0, Ranges::new()));
         let changed = host.buffer_changes();
-        let slots = if *passes % 16 == 0 {
+        let slots = if *passes % 64 == 0 {
             ranges.clear();
             host.buffer_slots()
         } else {
