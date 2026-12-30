@@ -5762,6 +5762,9 @@ impl<'a> Lower<'a> {
                 _ => return Err("a scalar memory read as data"),
             };
             (first, src, props, image, uav, used)
+        } else if let Some(used) = self.counted_view(site, count) {
+            let src = Source::Loaded { load: site, first: 0 };
+            (0, src, (11, 0), None, false, Some(used))
         } else {
             // A descriptor kept per lane in VGPRs (`Resources::lane_copied`): the code only
             // copies its dwords and compares them, lane against first lane, and every load
@@ -6156,6 +6159,24 @@ impl<'a> Lower<'a> {
             _ => false,
         };
         biased.then(|| self.host_word(RootType::Other(USER_VIEW_BIAS), rp.slot, 0))
+    }
+
+    /// A buffer view only counted (`Srv`, 4 dwords, `stride > 0` at a table entry).
+    fn counted_view(&self, site: Site, count: u32) -> Option<&'a UsedResource> {
+        if count != 4 {
+            return None;
+        }
+        let a = self.scalar.get(&site)?;
+        if a.dynamic.is_some() || a.offset % 4 != 0 {
+            return None;
+        }
+        let src = Source::Loaded { load: site, first: 0 };
+        self.used_kind(&src).filter(|u| {
+            u.kind == ResourceType::Srv
+                && u.dwords == 4
+                && u.stride > 0
+                && u.table_offset_dwords == a.offset / 4
+        })
     }
 
     /// The used-resource entry a descriptor loaded from a table falls in.
