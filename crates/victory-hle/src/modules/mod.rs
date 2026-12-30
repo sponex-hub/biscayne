@@ -11,6 +11,7 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
+pub mod bvh;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
@@ -53,6 +54,7 @@ pub(crate) fn all() -> Vec<HleModule> {
         gameinput::module(),
         d3d12x::module(),
         audio::module(),
+        bvh::module(),
         dsp::module(),
         xg::module(),
     ];

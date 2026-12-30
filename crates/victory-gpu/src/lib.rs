@@ -50,6 +50,8 @@ pub mod queue;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
+pub mod rt;
+#[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
