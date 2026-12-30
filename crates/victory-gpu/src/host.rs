@@ -7744,7 +7744,9 @@ impl Host {
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
-        if size <= CARD_POOL_MOST
+        static POOL_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *POOL_ON.get_or_init(|| std::env::var_os("VICTORY_CARD_POOL").is_some_and(|v| v == "1"))
+            && size <= CARD_POOL_MOST
             && let Some(buf) = card_pool_buffer(&self.device, size)
         {
             return Some(buf);
