@@ -6578,83 +6578,11 @@ fn direct_reads() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_READS").is_none_or(|v| v != "0"))
 }
 
-fn fast_copy() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FAST_COPY").is_none_or(|v| v != "0"))
-}
-
-thread_local! {
-    static FAST_COPY_CTX: std::cell::Cell<(*const windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, *const std::sync::atomic::AtomicBool)> =
-        const { std::cell::Cell::new((std::ptr::null(), std::ptr::null())) };
-}
-
-unsafe extern "system" fn fast_copy_veh(
-    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
-) -> i32 {
-    const EXCEPTION_ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
-    const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
-    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
-    // SAFETY: `info` and `ExceptionRecord` are provided by Windows VEH.
-    let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode };
-    if code != EXCEPTION_ACCESS_VIOLATION {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    let (saved, faulted) = FAST_COPY_CTX.get();
-    if saved.is_null() {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    FAST_COPY_CTX.set((std::ptr::null(), std::ptr::null()));
-    // SAFETY: `faulted` and `saved` are valid stack pointers on this thread.
-    unsafe {
-        (*faulted).store(true, Ordering::Release);
-        std::ptr::copy_nonoverlapping(saved, (*info).ContextRecord, 1);
-    }
-    EXCEPTION_CONTINUE_EXECUTION
-}
-
-fn ensure_fast_copy_veh() {
-    static INSTALLED: OnceLock<()> = OnceLock::new();
-    INSTALLED.get_or_init(|| {
-        // SAFETY: registers a process-wide VEH that only acts when `FAST_COPY_CTX` is set on the faulting thread.
-        unsafe {
-            windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(
-                1,
-                Some(fast_copy_veh),
-            );
-        }
-    });
-}
-
-/// Fast user-mode `memcpy` guarded by a thread-local VEH recovery point.
-/// Falls back to `false` on any access violation so `copy_mapped` can run
-/// `read_sparse` / `read_pieces`.
-#[inline(never)]
-fn read_fast(src: *const u8, dst: *mut u8, len: usize) -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, RtlCaptureContext};
-    ensure_fast_copy_veh();
-    let faulted = std::sync::atomic::AtomicBool::new(false);
-    // SAFETY: `CONTEXT` is POD and `RtlCaptureContext` initializes it.
-    let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
-    // SAFETY: captures the current thread context into `ctx`.
-    unsafe { RtlCaptureContext(&mut ctx) };
-    if faulted.load(Ordering::Acquire) {
-        return false;
-    }
-    FAST_COPY_CTX.set((&ctx, &faulted));
-    // SAFETY: `dst` is valid writable host memory of `len` bytes; `src` faults are caught by `fast_copy_veh`.
-    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
-    FAST_COPY_CTX.set((std::ptr::null(), std::ptr::null()));
-    true
-}
-
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if len >= 256 && fast_copy() {
-        return read_fast(src, dst, len);
-    }
     let mut done = 0;
     if direct_reads() {
         // SAFETY: the destination is mapped writable memory of `len` bytes; the
