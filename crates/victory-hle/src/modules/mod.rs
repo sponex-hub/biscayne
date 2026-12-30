@@ -54,10 +54,12 @@ pub(crate) fn all() -> Vec<HleModule> {
         gameinput::module(),
         d3d12x::module(),
         audio::module(),
-        bvh::module(),
         dsp::module(),
         xg::module(),
     ];
+    if std::env::var_os("VICTORY_DXR").is_some_and(|v| v == "1") {
+        all.push(bvh::module());
+    }
     #[cfg(windows)]
     all.push(apu::module());
     #[cfg(windows)]
