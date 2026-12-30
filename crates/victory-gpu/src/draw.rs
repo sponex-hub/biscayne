@@ -1350,20 +1350,87 @@ impl State {
         // released resource goes stale without a write, and a slot written
         // before its memory had a host copy is only made then.
         type Ranges = std::collections::HashMap<u32, (std::sync::Arc<crate::shadow::Shadow>, u64, u64)>;
-        static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, (u64, Ranges)>>> =
+        struct HeapEntry {
+            passes: u64,
+            ranges: Ranges,
+            pending: Vec<u32>,
+        }
+        static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, HeapEntry>>> =
             std::sync::Mutex::new(None);
+        static AHEAD_STARTED: std::sync::Once = std::sync::Once::new();
+        AHEAD_STARTED.call_once(|| {
+            if std::env::var_os("VICTORY_HEAP_AHEAD").is_none_or(|v| v != "0") {
+                let _ = std::thread::Builder::new()
+                    .name("biscayne-heap-ahead".into())
+                    .spawn(|| {
+                        loop {
+                            let mut did_work = false;
+                            crate::descriptor::each_shader_heap(|heap, host| {
+                                let Ok(mut kept) = RANGES.try_lock() else {
+                                    return;
+                                };
+                                let map = kept.get_or_insert_with(Default::default);
+                                let entry = map
+                                    .entry(std::ptr::from_ref(host) as usize)
+                                    .or_insert_with(|| HeapEntry {
+                                        passes: 0,
+                                        ranges: Ranges::new(),
+                                        pending: Vec::new(),
+                                    });
+                                if entry.pending.is_empty() {
+                                    entry.pending = host.buffer_changes();
+                                }
+                                let started = std::time::Instant::now();
+                                for _ in 0..64 {
+                                    let Some(index) = entry.pending.pop() else {
+                                        break;
+                                    };
+                                    did_work = true;
+                                    entry.ranges.remove(&index);
+                                    let Some(handle) = heap.handle(index) else {
+                                        continue;
+                                    };
+                                    let Some(view) = host.mirror(index, handle, true) else {
+                                        continue;
+                                    };
+                                    let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(&view) else {
+                                        continue;
+                                    };
+                                    entry.ranges.insert(index, (shadow, address, address + len));
+                                    if started.elapsed() >= std::time::Duration::from_millis(2) {
+                                        break;
+                                    }
+                                }
+                            });
+                            if !did_work {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                        }
+                    });
+            }
+        });
         let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-        let (passes, ranges) = kept
+        let entry = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
-            .or_insert_with(|| (0, Ranges::new()));
+            .or_insert_with(|| HeapEntry {
+                passes: 0,
+                ranges: Ranges::new(),
+                pending: Vec::new(),
+            });
+        let passes = &mut entry.passes;
+        let ranges = &mut entry.ranges;
         let changed = host.buffer_changes();
-        let slots = if *passes % 64 == 0 {
+        let mut slots = if *passes % 64 == 0 {
             ranges.clear();
+            entry.pending.clear();
             host.buffer_slots()
         } else {
             changed
         };
+        if !entry.pending.is_empty() {
+            slots.extend(entry.pending.drain(..));
+        }
         *passes += 1;
         // Whether the device was there before the pass: a view that removes
         // it is named below.
