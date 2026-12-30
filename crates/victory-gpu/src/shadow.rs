@@ -81,6 +81,8 @@ pub(crate) struct Shadow {
     slab_offset: u64,
     /// `(slab_index, offset, aligned_size)` to return on drop.
     slab_slice: Option<(usize, u64, u64)>,
+    /// Copied sub-ranges of active `Final` immutable ranges, keyed by `Final::start`.
+    final_held: Mutex<std::collections::BTreeMap<usize, (u64, Vec<(usize, usize)>)>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1737,6 +1739,7 @@ impl Shadow {
             place: None,
             slab_offset: 0,
             slab_slice: None,
+            final_held: Mutex::default(),
         }
     }
 
@@ -2406,6 +2409,10 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        finals_refresh(&self.final_held, from, to, |a, b| self.update_free_uncached(a, b))
+    }
+
+    fn update_free_uncached(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
@@ -2803,6 +2810,154 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return find(address, len);
     }
     lookup(address, len, true)
+}
+
+struct Final {
+    start: usize,
+    end: usize,
+    generation: u64,
+}
+
+static FINALS: std::sync::RwLock<std::collections::BTreeMap<usize, Arc<Final>>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+static FINAL_SPAN: [std::sync::atomic::AtomicUsize; 2] = [
+    std::sync::atomic::AtomicUsize::new(usize::MAX),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+static FINAL_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn finals_touches(from: usize, to: usize) -> bool {
+    let lo = FINAL_SPAN[0].load(Ordering::Relaxed);
+    let hi = FINAL_SPAN[1].load(Ordering::Relaxed);
+    from < hi && to > lo
+}
+
+fn finals_update_span(map: &std::collections::BTreeMap<usize, Arc<Final>>) {
+    let lo = map.keys().next().copied().unwrap_or(usize::MAX);
+    let hi = map.values().map(|f| f.end).max().unwrap_or(0);
+    FINAL_SPAN[0].store(lo, Ordering::Relaxed);
+    FINAL_SPAN[1].store(hi, Ordering::Relaxed);
+}
+
+#[allow(dead_code)]
+pub(crate) fn finals_make(start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let mut map = FINALS.write().unwrap_or_else(|e| e.into_inner());
+    let drop_keys: Vec<usize> = map
+        .range(..end)
+        .filter(|(_, f)| f.end > start)
+        .map(|(&k, _)| k)
+        .collect();
+    for k in drop_keys {
+        map.remove(&k);
+    }
+    let generation = FINAL_GEN.fetch_add(1, Ordering::Relaxed);
+    map.insert(start, Arc::new(Final { start, end, generation }));
+    finals_update_span(&map);
+}
+
+#[allow(dead_code)]
+pub(crate) fn finals_end(from: usize, to: usize) {
+    if from >= to || !finals_touches(from, to) {
+        return;
+    }
+    let mut map = FINALS.write().unwrap_or_else(|e| e.into_inner());
+    let drop_keys: Vec<usize> = map
+        .range(..to)
+        .filter(|(_, f)| f.end > from)
+        .map(|(&k, _)| k)
+        .collect();
+    if drop_keys.is_empty() {
+        return;
+    }
+    for k in drop_keys {
+        map.remove(&k);
+    }
+    finals_update_span(&map);
+}
+
+pub(crate) fn finals_written(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    finals_end(at, at.saturating_add(len));
+}
+
+fn finals_refresh(
+    held: &Mutex<std::collections::BTreeMap<usize, (u64, Vec<(usize, usize)>)>>,
+    from: usize,
+    to: usize,
+    mut copy_fn: impl FnMut(usize, usize) -> usize,
+) -> usize {
+    if from >= to {
+        return 0;
+    }
+    if !finals_touches(from, to) {
+        return copy_fn(from, to);
+    }
+    let overlapping: Vec<Arc<Final>> = {
+        let map = FINALS.read().unwrap_or_else(|e| e.into_inner());
+        map.range(..to)
+            .filter(|(_, f)| f.end > from)
+            .map(|(_, f)| f.clone())
+            .collect()
+    };
+    if overlapping.is_empty() {
+        return copy_fn(from, to);
+    }
+    let mut h = held.lock().unwrap_or_else(|e| e.into_inner());
+    let mut copied = 0;
+    let mut at = from;
+    for f in overlapping {
+        if f.start > at {
+            copied += copy_fn(at, f.start.min(to));
+            at = f.start.min(to);
+        }
+        let sub_from = at.max(f.start);
+        let sub_to = to.min(f.end);
+        if sub_from >= sub_to {
+            continue;
+        }
+        let entry = h.entry(f.start).or_insert_with(|| (f.generation, Vec::new()));
+        if entry.0 != f.generation {
+            *entry = (f.generation, Vec::new());
+        }
+        let mut cur = sub_from;
+        let existing = entry.1.clone();
+        for (a, b) in existing {
+            if a > cur {
+                let end = a.min(sub_to);
+                if cur < end {
+                    copied += copy_fn(cur, end);
+                    entry.1.push((cur, end));
+                }
+            }
+            cur = cur.max(b);
+            if cur >= sub_to {
+                break;
+            }
+        }
+        if cur < sub_to {
+            copied += copy_fn(cur, sub_to);
+            entry.1.push((cur, sub_to));
+        }
+        entry.1.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(entry.1.len());
+        for &(a, b) in &entry.1 {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        entry.1 = merged;
+        at = sub_to;
+    }
+    if at < to {
+        copied += copy_fn(at, to);
+    }
+    copied
 }
 
 const DIRECT_SLAB_BYTES: u64 = 4 << 20;

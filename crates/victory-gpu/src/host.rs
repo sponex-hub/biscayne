@@ -6458,6 +6458,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if title_dst {
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
+        crate::shadow::finals_written(dst as usize, len);
     }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
@@ -7481,6 +7482,174 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+const CARD_POOL_BLOCK: u64 = 4 << 20;
+const CARD_POOL_SLOT: u64 = 64 << 10;
+const CARD_POOL_SLOTS: u32 = 64;
+const CARD_POOL_MOST: u64 = 256 << 10;
+
+struct CardPoolBlock {
+    heap: ID3D12Heap,
+    used: u64,
+}
+
+struct CardPool {
+    blocks: Vec<CardPoolBlock>,
+    live: Vec<(ID3D12Resource, usize, u32, u32)>,
+    last_reclaim: std::time::Instant,
+}
+
+impl CardPool {
+    fn new() -> Self {
+        CardPool {
+            blocks: Vec::new(),
+            live: Vec::new(),
+            last_reclaim: std::time::Instant::now(),
+        }
+    }
+
+    fn mask(first: u32, n: u32) -> u64 {
+        if n >= 64 {
+            u64::MAX
+        } else {
+            ((1u64 << n) - 1) << first
+        }
+    }
+
+    fn reclaim(&mut self) {
+        let mut i = 0;
+        while i < self.live.len() {
+            if references(&self.live[i].0) <= 1 {
+                let (_, block_idx, first, n) = self.live.swap_remove(i);
+                if let Some(block) = self.blocks.get_mut(block_idx) {
+                    block.used &= !Self::mask(first, n);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        self.last_reclaim = std::time::Instant::now();
+    }
+
+    fn reserve_existing(&mut self, n: u32) -> Option<(ID3D12Heap, usize, u32)> {
+        if self.last_reclaim.elapsed() >= std::time::Duration::from_secs(1) {
+            self.reclaim();
+        }
+        let mut best = None;
+        for try_reclaim in [false, true] {
+            if try_reclaim {
+                self.reclaim();
+            }
+            for (idx, block) in self.blocks.iter().enumerate() {
+                if CARD_POOL_SLOTS - block.used.count_ones() < n {
+                    continue;
+                }
+                for first in 0..=CARD_POOL_SLOTS - n {
+                    let m = Self::mask(first, n);
+                    if block.used & m == 0 {
+                        let score = block.used.count_ones();
+                        if best.is_none_or(|(_, _, _, best_score)| score > best_score) {
+                            best = Some((idx, first, m, score));
+                        }
+                        break;
+                    }
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+        let (idx, first, m, _) = best?;
+        let block = &mut self.blocks[idx];
+        block.used |= m;
+        Some((block.heap.clone(), idx, first))
+    }
+}
+
+static CARD_POOL: Mutex<Option<CardPool>> = Mutex::new(None);
+
+fn card_pool_buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
+    let n = size.max(1).div_ceil(CARD_POOL_SLOT) as u32;
+    if n == 0 || u64::from(n) * CARD_POOL_SLOT > CARD_POOL_MOST {
+        return None;
+    }
+    let reserved = {
+        let mut guard = CARD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = guard.get_or_insert_with(CardPool::new);
+        pool.reserve_existing(n)
+    };
+    let (heap, block_idx, first) = match reserved {
+        Some(r) => r,
+        None => {
+            let heap_desc = D3D12_HEAP_DESC {
+                SizeInBytes: CARD_POOL_BLOCK,
+                Properties: D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                Alignment: CARD_POOL_SLOT,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain default-heap creation.
+            unsafe { device.CreateHeap(&heap_desc, &mut heap) }.ok()?;
+            let heap = heap?;
+            let mut guard = CARD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let pool = guard.get_or_insert_with(CardPool::new);
+            if let Some(r) = pool.reserve_existing(n) {
+                drop(heap);
+                r
+            } else {
+                let idx = pool.blocks.len();
+                pool.blocks.push(CardPoolBlock {
+                    heap: heap.clone(),
+                    used: CardPool::mask(0, n),
+                });
+                (heap, idx, 0)
+            }
+        }
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: `heap` is live and `first * CARD_POOL_SLOT + size <= CARD_POOL_BLOCK`.
+    let placed = unsafe {
+        device.CreatePlacedResource(
+            &heap,
+            u64::from(first) * CARD_POOL_SLOT,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut buffer,
+        )
+    };
+    let mut guard = CARD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = guard.get_or_insert_with(CardPool::new);
+    match placed.ok().and(buffer) {
+        Some(buf) => {
+            pool.live.push((buf.clone(), block_idx, first, n));
+            Some(buf)
+        }
+        None => {
+            if let Some(block) = pool.blocks.get_mut(block_idx) {
+                block.used &= !CardPool::mask(first, n);
+            }
+            None
+        }
+    }
+}
+
 impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
@@ -7561,6 +7730,11 @@ impl Host {
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        if size <= CARD_POOL_MOST
+            && let Some(buf) = card_pool_buffer(&self.device, size)
+        {
+            return Some(buf);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
