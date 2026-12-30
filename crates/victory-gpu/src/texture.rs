@@ -1041,7 +1041,7 @@ fn staged_from(resource: This) -> u32 {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref()
         .and_then(|map| map.get(&(resource as usize)))
-        .map_or(u32::MAX, |s| s.first + s.drop)
+        .map_or(u32::MAX, |s| if s.first == 0 { 0 } else { s.first + s.drop })
 }
 
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
@@ -1673,7 +1673,7 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(resource as usize))
-        && s.first + s.drop <= first
+        && (s.first == 0 || s.first + s.drop <= first)
     {
         return Some(s.clone());
     }
