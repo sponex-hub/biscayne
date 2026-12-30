@@ -1497,9 +1497,9 @@ impl State {
         /// long (the world's first minutes: over 20,000 slots, which at the
         /// usual pace took three and a half minutes with the materials
         /// black) as much more as `CATCH_UP` in all allows.
-        const PER_FRAME: u64 = 256 << 20;
-        const PER_FRAME_CATCHING_UP: u64 = 768 << 20;
-        const LONG: u64 = 500;
+        const PER_FRAME: u64 = 32 << 20;
+        const PER_FRAME_CATCHING_UP: u64 = 64 << 20;
+        const LONG: u64 = 2_000;
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
@@ -1555,8 +1555,8 @@ impl State {
         // records the frame, and making and staging 192 MB of textures took
         // 1.6-2.2 s of each of the world's first twenty frames (run 20).
         // The rest waits for the next frames, as it does past the bytes.
-        const SPAN: std::time::Duration = std::time::Duration::from_millis(250);
-        const SPAN_CATCHING_UP: std::time::Duration = std::time::Duration::from_millis(1500);
+        const SPAN: std::time::Duration = std::time::Duration::from_millis(16);
+        const SPAN_CATCHING_UP: std::time::Duration = std::time::Duration::from_millis(40);
         let (per_frame, span) = if census[0] > LONG && catching_up(std::time::Duration::ZERO) {
             (PER_FRAME_CATCHING_UP, SPAN_CATCHING_UP)
         } else {

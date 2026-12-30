@@ -46,7 +46,7 @@ $env:VICTORY_TEXTURE_DROP_MIPS   = '1'          # drop 1 mip on large 2D texture
 $env:VICTORY_TEXTURE_BUDGET_MB   = '3584'       # keep texture pool under 3.5 GB so VRAM never spills to system RAM
 $env:VICTORY_JOIN_COPIES         = '1'
 $env:VICTORY_CARD_REHASH_RUNS    = '1'
-$env:VICTORY_GPU_DETILE          = '1'          # GPU compute detile for large >=256 KiB textures (128 MiB cap)
+$env:VICTORY_GPU_DETILE          = '0'          # disable per-texture GPU detile allocs until pooled scratch ring is ready
 $console = if ($SeriesX) { 'series-x' } else { 'series-s' }
 
 # Shader warm-up: without it every shader is translated and compiled while the game runs, behind a
