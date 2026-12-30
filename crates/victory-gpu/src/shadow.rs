@@ -2722,7 +2722,9 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    if let Some(entry) = buffers().remove(&(start, resource)) {
+        finals_end(start as usize, entry.end as usize);
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
