@@ -85,6 +85,10 @@ extern "system" fn dispatch(context: *mut c_void, description: *const u8) -> u32
     let (list, colour, output) = (pointer(LIST), pointer(COLOUR), pointer(OUTPUT));
     let render = [word(RENDER), word(RENDER + 4)];
     let size = [word(RENDER + 8), word(RENDER + 12)];
+    let jitter = [
+        f32::from_bits(word(OUTPUT + 48)),
+        f32::from_bits(word(OUTPUT + 52)),
+    ];
     if call < 2 {
         let words: Vec<String> = (0..LEN / 4).map(|i| format!("{:x}", word(4 * i))).collect();
         tracing::info!(
@@ -93,6 +97,7 @@ extern "system" fn dispatch(context: *mut c_void, description: *const u8) -> u32
             output = format_args!("{output:#x}"),
             ?render,
             ?size,
+            ?jitter,
             words = words.join(" "),
             "the title's upscaler: an upscale dispatch"
         );
@@ -103,7 +108,14 @@ extern "system" fn dispatch(context: *mut c_void, description: *const u8) -> u32
         && output != 0
         && sane(render)
         && sane(size)
-        && crate::list::upscale(list as crate::object::This, colour as crate::object::This, output as crate::object::This, render, size);
+        && crate::list::upscale(
+            list as crate::object::This,
+            colour as crate::object::This,
+            output as crate::object::This,
+            render,
+            size,
+            jitter,
+        );
     if drawn {
         CALLS[1].fetch_add(1, Relaxed);
         // (the interface's "ok")

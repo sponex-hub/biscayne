@@ -1137,20 +1137,29 @@ pub(crate) fn detile_pipeline() -> Option<&'static (ID3D12RootSignature, ID3D12P
 /// part of the colour input the title rendered, drawn over the output with
 /// linear filtering.
 const UPSCALE: &str = r#"
-#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants = 4, b0, visibility = SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter = FILTER_MIN_MAG_LINEAR_MIP_POINT, addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP, addressW = TEXTURE_ADDRESS_CLAMP, visibility = SHADER_VISIBILITY_PIXEL)"
+#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants = 6, b0, visibility = SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter = FILTER_MIN_MAG_LINEAR_MIP_POINT, addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP, addressW = TEXTURE_ADDRESS_CLAMP, visibility = SHADER_VISIBILITY_PIXEL)"
 Texture2D<float4> colour : register(t0);
 SamplerState smooth : register(s0);
-cbuffer sizes : register(b0) { float2 scale; float2 limit; };
+cbuffer sizes : register(b0) { float2 scale; float2 limit; float2 jitter_uv; };
+float3 clean_hdr(float3 c) {
+    uint3 bits = asuint(c);
+    c = float3(
+        (bits.x & 0x7fffffffu) > 0x7f800000u ? 0.0 : c.x,
+        (bits.y & 0x7fffffffu) > 0x7f800000u ? 0.0 : c.y,
+        (bits.z & 0x7fffffffu) > 0x7f800000u ? 0.0 : c.z
+    );
+    return clamp(c, 0.0, 65000.0);
+}
 [RootSignature(RS)]
 float4 upscale(float4 p : SV_Position) : SV_Target {
-    float2 uv = min(p.xy * scale, limit);
+    float2 uv = clamp(p.xy * scale + jitter_uv, 0.0, limit);
     float2 dx = float2(scale.x, 0.0);
     float2 dy = float2(0.0, scale.y);
-    float3 c  = max(colour.SampleLevel(smooth, uv, 0).rgb, 0.0);
-    float3 n0 = max(colour.SampleLevel(smooth, min(uv + dx, limit), 0).rgb, 0.0);
-    float3 n1 = max(colour.SampleLevel(smooth, max(uv - dx, 0.0),   0).rgb, 0.0);
-    float3 n2 = max(colour.SampleLevel(smooth, min(uv + dy, limit), 0).rgb, 0.0);
-    float3 n3 = max(colour.SampleLevel(smooth, max(uv - dy, 0.0),   0).rgb, 0.0);
+    float3 c  = clean_hdr(colour.SampleLevel(smooth, uv, 0).rgb);
+    float3 n0 = clean_hdr(colour.SampleLevel(smooth, clamp(uv + dx, 0.0, limit), 0).rgb);
+    float3 n1 = clean_hdr(colour.SampleLevel(smooth, clamp(uv - dx, 0.0, limit), 0).rgb);
+    float3 n2 = clean_hdr(colour.SampleLevel(smooth, clamp(uv + dy, 0.0, limit), 0).rgb);
+    float3 n3 = clean_hdr(colour.SampleLevel(smooth, clamp(uv - dy, 0.0, limit), 0).rgb);
     float3 nmin = min(min(n0, n1), min(n2, n3));
     float3 nmax = max(max(n0, n1), max(n2, n3));
     float3 nmid = 0.25 * (n0 + n1 + n2 + n3);
@@ -1390,7 +1399,7 @@ fn record_overlay(
         list.SetGraphicsRootSignature(&root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        list.SetGraphicsRoot32BitConstants(1, 4, sizes.as_ptr().cast(), 0);
+        list.SetGraphicsRoot32BitConstants(1, 6, sizes.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -1423,6 +1432,7 @@ pub(crate) fn record_upscale(
     output: &ID3D12Resource,
     render: [u32; 2],
     size: [u32; 2],
+    jitter: [f32; 2],
 ) -> bool {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
         return false;
@@ -1466,11 +1476,15 @@ pub(crate) fn record_upscale(
     let target = host.rtv(Some(output), Some(&target));
     let (width, height) = (size[0].min(to.Width as u32), size[1].min(to.Height));
     let (w, h) = (from.Width as f32, from.Height as f32);
-    let sizes: [f32; 4] = [
+    let jx = if jitter[0].is_finite() { jitter[0].clamp(-2.0, 2.0) } else { 0.0 };
+    let jy = if jitter[1].is_finite() { jitter[1].clamp(-2.0, 2.0) } else { 0.0 };
+    let sizes: [f32; 6] = [
         render[0] as f32 / (width as f32 * w),
         render[1] as f32 / (height as f32 * h),
         (render[0] as f32 - 0.5) / w,
         (render[1] as f32 - 0.5) / h,
+        -jx / w,
+        -jy / h,
     ];
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
         ptr: pass.cpu + (slot * pass.step) as usize,
@@ -1495,7 +1509,7 @@ pub(crate) fn record_upscale(
         list.SetGraphicsRootSignature(&root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        list.SetGraphicsRoot32BitConstants(1, 4, sizes.as_ptr().cast(), 0);
+        list.SetGraphicsRoot32BitConstants(1, 6, sizes.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,

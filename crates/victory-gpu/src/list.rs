@@ -789,7 +789,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// input over `size` texels of the output. What the title had set on the
 /// list is set again after it. False if nothing was recorded.
 #[cfg(windows)]
-pub(crate) fn upscale(this: This, colour: This, output: This, render: [u32; 2], size: [u32; 2]) -> bool {
+pub(crate) fn upscale(this: This, colour: This, output: This, render: [u32; 2], size: [u32; 2], jitter: [f32; 2]) -> bool {
     const RENDER_TARGET: u32 = 0x4;
     const PIXEL_READ: u32 = 0x80;
     // (pointers of the title's: sixteen-byte aligned heap addresses at least)
@@ -810,7 +810,7 @@ pub(crate) fn upscale(this: This, colour: This, output: This, render: [u32; 2], 
     crate::texture::host_written(output);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("draw 3x1 [upscale of ours] {colour:?} {render:?} over {output:?} {size:?}"));
-    if !crate::host::record_upscale(list, from, to, render, size) {
+    if !crate::host::record_upscale(list, from, to, render, size, jitter) {
         return false;
     }
     // SAFETY: the title passes one of its lists; a list is recorded by one
