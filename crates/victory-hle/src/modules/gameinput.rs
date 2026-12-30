@@ -61,23 +61,30 @@ const DEVICES: usize = PADS + 2;
 const HISTORY: usize = 32;
 const POLL: Duration = Duration::from_millis(8);
 
-/// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
+/// The keyboard & mouse stand-in gamepad (virtual key, button).
+/// Sticks: W/A/S/D left, Mouse (F1 toggle or hold RMB) or I/J/K/L right;
+/// Triggers: LMB/RMB or Z/C.
+const FALLBACK_BUTTONS: [(u8, u32); 20] = [
+    (0x1B, MENU),           // Esc -> Pause
+    (0x09, VIEW),           // Tab -> View
+    (b'M', VIEW),           // M -> Map / View
+    (0x0D, A),              // Enter -> A
+    (0xA0, A),              // Left Shift -> Sprint / A
+    (0x08, B),              // Backspace -> B
+    (b'R', B),              // R -> Reload / B
+    (b'X', X),              // X -> X
+    (0x20, X),              // Space -> Jump / Handbrake / X
+    (b'Y', Y),              // Y -> Y
+    (b'F', Y),              // F -> Enter/Exit Vehicle / Y
+    (0x26, UP),             // Up Arrow
+    (0x28, DOWN),           // Down Arrow
+    (0x25, LEFT),           // Left Arrow
+    (0x27, RIGHT),          // Right Arrow
+    (b'Q', LEFT_SHOULDER),  // Q -> Cover / LB
+    (b'E', RIGHT_SHOULDER), // E -> Interact / RB
+    (0xA2, LEFT_STICK),     // Left Ctrl -> Crouch / L3
+    (b'C', RIGHT_STICK),    // C -> Look Behind / R3
+    (b'H', RIGHT_STICK),    // H -> R3
 ];
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
@@ -123,17 +130,21 @@ fn fallback(keys: &[KeyState]) -> PadState {
             0.0
         }
     };
+    #[cfg(windows)]
+    let (mx, my, ml_lt, ml_rt) = host::mouse_pad();
+    #[cfg(not(windows))]
+    let (mx, my, ml_lt, ml_rt) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
     PadState {
         buttons: FALLBACK_BUTTONS
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
+        left_trigger: (on(b'Z') + ml_lt).min(1.0),
+        right_trigger: (on(b'C') + ml_rt).min(1.0),
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        right_x: (on(b'L') - on(b'J') + mx).clamp(-1.0, 1.0),
+        right_y: (on(b'I') - on(b'K') + my).clamp(-1.0, 1.0),
     }
 }
 
@@ -1253,6 +1264,80 @@ mod host {
             .filter(|&&(at, hold, _)| (at..at + hold).contains(&now))
             .map(|&(_, _, vk)| vk)
             .collect()
+    }
+
+    /// Returns `(right_x, right_y, left_trigger, right_trigger)` from host mouse.
+    /// `F1` toggles cursor capture; holding Right Mouse Button also enables mouse-look.
+    pub(super) fn mouse_pad() -> (f32, f32, f32, f32) {
+        use std::sync::atomic::AtomicBool;
+        use windows_sys::Win32::Foundation::{POINT, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, SetCursorPos};
+
+        static CAPTURED: AtomicBool = AtomicBool::new(false);
+        static F1_WAS_DOWN: AtomicBool = AtomicBool::new(false);
+        static LAST_POS: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+
+        if !focused() {
+            *LAST_POS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+
+        let f1_down = unsafe { GetAsyncKeyState(0x70) } < 0; // VK_F1
+        let was = F1_WAS_DOWN.swap(f1_down, Ordering::Relaxed);
+        if f1_down && !was {
+            let next = !CAPTURED.load(Ordering::Relaxed);
+            CAPTURED.store(next, Ordering::Relaxed);
+            *LAST_POS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            tracing::info!(captured = next, "mouse-look capture toggled (F1)");
+        }
+
+        let lmb = unsafe { GetAsyncKeyState(0x01) } < 0; // VK_LBUTTON
+        let rmb = unsafe { GetAsyncKeyState(0x02) } < 0; // VK_RBUTTON
+        let lt = if rmb { 1.0 } else { 0.0 };
+        let rt = if lmb { 1.0 } else { 0.0 };
+
+        let captured = CAPTURED.load(Ordering::Relaxed);
+        if !captured && !rmb {
+            *LAST_POS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return (0.0, 0.0, lt, rt);
+        }
+
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            return (0.0, 0.0, lt, rt);
+        }
+
+        let (dx, dy) = if captured {
+            let hwnd = unsafe { GetForegroundWindow() };
+            let mut rc = RECT::default();
+            if !hwnd.is_null() && unsafe { GetWindowRect(hwnd, &mut rc) } != 0 {
+                let cx = (rc.left + rc.right) / 2;
+                let cy = (rc.top + rc.bottom) / 2;
+                let mut last = LAST_POS.lock().unwrap_or_else(|e| e.into_inner());
+                let delta = match *last {
+                    Some((lx, ly)) => ((pt.x - lx) as f32, (pt.y - ly) as f32),
+                    None => (0.0, 0.0),
+                };
+                unsafe { SetCursorPos(cx, cy) };
+                *last = Some((cx, cy));
+                delta
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            let mut last = LAST_POS.lock().unwrap_or_else(|e| e.into_inner());
+            let delta = match *last {
+                Some((lx, ly)) => ((pt.x - lx) as f32, (pt.y - ly) as f32),
+                None => (0.0, 0.0),
+            };
+            *last = Some((pt.x, pt.y));
+            delta
+        };
+
+        const SENS: f32 = 14.0;
+        let rx = (dx / SENS).clamp(-1.0, 1.0);
+        let ry = (-dy / SENS).clamp(-1.0, 1.0);
+        (rx, ry, lt, rt)
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
