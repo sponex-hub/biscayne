@@ -1345,7 +1345,7 @@ fn overlay_pipeline(format: DXGI_FORMAT) -> Option<PlanePipeline> {
 /// Records into `list` the interface plane `plane` (readable by pixel
 /// shaders) drawn over `back` (a render target of `format`, `width` by
 /// `height`), stretched to it. False if nothing was recorded.
-fn record_overlay(
+pub(crate) fn record_overlay(
     list: &ID3D12GraphicsCommandList,
     plane: &ID3D12Resource,
     back: &ID3D12Resource,
@@ -6732,6 +6732,7 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    fg: Option<crate::frame_gen::FgContext>,
 }
 
 fn process_cpu_us() -> Option<u64> {
@@ -7250,6 +7251,11 @@ impl Host {
         }
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
+            if let Some(fg) = p.fg.as_ref() {
+                fg.pause_and_wait();
+            }
+            let swap_lock = p.fg.as_ref().map(|fg| fg.swap_lock.clone());
+            let _fg_swap = swap_lock.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -7258,7 +7264,12 @@ impl Host {
                     .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
             };
             match resized {
-                Ok(()) => (p.width, p.height, p.format) = (width, height, format),
+                Ok(()) => {
+                    (p.width, p.height, p.format) = (width, height, format);
+                    if let Some(fg) = p.fg.as_mut() {
+                        fg.resize(&self.device, width, height, format);
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, "swap chain not resized");
                     return None;
@@ -7279,6 +7290,102 @@ impl Host {
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
+            if let Some(fg) = p.fg.as_mut()
+                && !read_now
+            {
+                let slot = if late_free_present() {
+                    let finished = FINISHED.load(Ordering::Acquire);
+                    p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                        let list = self.new_list().ok()?;
+                        list.close();
+                        p.ahead.push((list, 0));
+                        Some(p.ahead.len() - 1)
+                    })
+                } else {
+                    None
+                };
+                let copy = match slot {
+                    Some(i) => &p.ahead[i].0,
+                    None => &p.copy,
+                };
+                let write_idx = {
+                    let (lock, _) = &*fg.shared;
+                    lock.lock().unwrap_or_else(|e| e.into_inner()).write_idx
+                };
+                copy.reset();
+                let list = &copy.list;
+                list.Barred(&[
+                    transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(
+                        &fg.textures[write_idx],
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ),
+                ]);
+                list.CopyResource(&fg.textures[write_idx], texture);
+                let mut post = vec![
+                    transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
+                    transition(
+                        &fg.textures[write_idx],
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    ),
+                ];
+                if let Some(plane) = overlay {
+                    list.Barred(&[
+                        transition(
+                            plane,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        ),
+                        transition(
+                            &fg.overlay,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ),
+                    ]);
+                    list.CopyResource(&fg.overlay, plane);
+                    post.push(transition(
+                        plane,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    ));
+                    post.push(transition(
+                        &fg.overlay,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    ));
+                }
+                list.Barred(&post);
+                copy.close();
+                match slot {
+                    Some(i) => {
+                        let flown = self.execute_own(copy);
+                        p.ahead[i].1 = flown;
+                    }
+                    None => self.execute(&[copy]),
+                }
+                let now = std::time::Instant::now();
+                let dt_ms = now.duration_since(fg.last_real_at).as_secs_f64() * 1000.0;
+                fg.last_real_at = now;
+                let (lock, cv) = &*fg.shared;
+                let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let old_prev = s.prev_idx;
+                if s.generation > 0 {
+                    s.prev_idx = s.curr_idx;
+                    s.has_prev = true;
+                }
+                s.curr_idx = write_idx;
+                s.write_idx = old_prev;
+                s.has_overlay = overlay.is_some();
+                if dt_ms > 5.0 && dt_ms < 2000.0 {
+                    s.ema_dt_ms = s.ema_dt_ms * 0.7 + dt_ms * 0.3;
+                }
+                s.generation += 1;
+                cv.notify_all();
+                p.meter.frame(p.hwnd);
+                return Some(false);
+            }
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -7384,6 +7491,11 @@ impl Host {
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             crate::fps_overlay::start(hwnd);
+            let fg = if crate::frame_gen::enabled() {
+                crate::frame_gen::FgContext::new(self, &swap_chain, width, height, format)
+            } else {
+                None
+            };
             Ok(Presenter {
                 swap_chain,
                 width,
@@ -7393,6 +7505,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                fg,
             })
         }
     }

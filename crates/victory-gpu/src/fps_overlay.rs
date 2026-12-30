@@ -146,7 +146,12 @@ fn sample() {
         return;
     };
     let now = Instant::now();
-    state.samples.push((now, crate::queue::frame_count()));
+    let count = if crate::frame_gen::enabled() {
+        crate::frame_gen::presented_count().max(crate::queue::frame_count())
+    } else {
+        crate::queue::frame_count()
+    };
+    state.samples.push((now, count));
     state.samples.retain(|(t, _)| now.duration_since(*t).as_secs_f64() <= 1.25);
     let (Some(&(t0, f0)), Some(&(t1, f1))) = (state.samples.first(), state.samples.last()) else {
         return;
