@@ -278,7 +278,7 @@ pub(crate) struct Shared {
 
 pub(crate) struct FgContext {
     pub(crate) textures: [ID3D12Resource; 3],
-    pub(crate) overlay: ID3D12Resource,
+    pub(crate) overlay: Arc<Mutex<Option<(ID3D12Resource, u64, u32, DXGI_FORMAT)>>>,
     pub(crate) srv_heap: ID3D12DescriptorHeap,
     pub(crate) rtv_heap: ID3D12DescriptorHeap,
     pub(crate) srv_step: u32,
@@ -300,7 +300,8 @@ impl FgContext {
         height: u32,
         format: DXGI_FORMAT,
     ) -> Option<Self> {
-        let (textures, overlay) = create_textures(&host.device, width, height, format)?;
+        let textures = create_textures(&host.device, width, height, format)?;
+        let overlay = Arc::new(Mutex::new(None));
         let srv_heap = create_heap(&host.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, true)?;
         let rtv_heap = create_heap(&host.device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false)?;
         // SAFETY: live device.
@@ -391,6 +392,51 @@ impl FgContext {
         }
     }
 
+    pub(crate) fn ensure_overlay(&self, device: &ID3D12Device, plane: &ID3D12Resource) -> Option<ID3D12Resource> {
+        // SAFETY: live resource.
+        let desc = unsafe { plane.GetDesc() };
+        let mut guard = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((res, w, h, f)) = guard.as_ref()
+            && *w == desc.Width
+            && *h == desc.Height
+            && *f == desc.Format
+        {
+            return Some(res.clone());
+        }
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let ov_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: desc.Width.max(1),
+            Height: desc.Height.max(1),
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: desc.Format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: live device and valid texture desc.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &ov_desc,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    None,
+                    &mut res,
+                )
+                .ok()?;
+        }
+        let res = res?;
+        *guard = Some((res.clone(), desc.Width, desc.Height, desc.Format));
+        Some(res)
+    }
+
     pub(crate) fn resize(
         &mut self,
         device: &ID3D12Device,
@@ -398,11 +444,11 @@ impl FgContext {
         height: u32,
         format: DXGI_FORMAT,
     ) -> bool {
-        let Some((textures, overlay)) = create_textures(device, width, height, format) else {
+        let Some(textures) = create_textures(device, width, height, format) else {
             return false;
         };
         self.textures = textures;
-        self.overlay = overlay;
+        *self.overlay.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let (lock, cv) = &*self.shared;
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
         s.has_prev = false;
@@ -450,7 +496,7 @@ fn create_textures(
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
-) -> Option<([ID3D12Resource; 3], ID3D12Resource)> {
+) -> Option<[ID3D12Resource; 3]> {
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -486,25 +532,7 @@ fn create_textures(
     let t0 = make()?;
     let t1 = make()?;
     let t2 = make()?;
-    let ov_desc = D3D12_RESOURCE_DESC {
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        ..desc
-    };
-    let mut ov: Option<ID3D12Resource> = None;
-    // SAFETY: live device.
-    unsafe {
-        device
-            .CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &ov_desc,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                None,
-                &mut ov,
-            )
-            .ok()?;
-    }
-    Some(([t0, t1, t2], ov?))
+    Some([t0, t1, t2])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -513,7 +541,7 @@ fn fg_worker(
     queue: ID3D12CommandQueue,
     swap_chain: IDXGISwapChain3,
     textures: [ID3D12Resource; 3],
-    overlay: ID3D12Resource,
+    overlay: Arc<Mutex<Option<(ID3D12Resource, u64, u32, DXGI_FORMAT)>>>,
     srv_heap: ID3D12DescriptorHeap,
     rtv_heap: ID3D12DescriptorHeap,
     srv_step: u32,
@@ -714,11 +742,18 @@ fn fg_worker(
                 }
 
                 if has_overlay {
-                    if back_state != D3D12_RESOURCE_STATE_RENDER_TARGET {
-                        list.Barred(&[transition(&back, back_state, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    let ov_res = overlay
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|(r, _, _, _)| r.clone());
+                    if let Some(ov_res) = ov_res {
+                        if back_state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                            list.Barred(&[transition(&back, back_state, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                        }
+                        record_overlay(&list, &ov_res, &back, format, width, height);
+                        back_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
                     }
-                    record_overlay(&list, &overlay, &back, format, width, height);
-                    back_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
                 }
 
                 list.Barred(&[transition(&back, back_state, D3D12_RESOURCE_STATE_PRESENT)]);

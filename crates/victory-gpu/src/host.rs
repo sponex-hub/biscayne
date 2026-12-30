@@ -7331,7 +7331,10 @@ impl Host {
                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                     ),
                 ];
-                if let Some(plane) = overlay {
+                let mut copied_overlay = false;
+                if let Some(plane) = overlay
+                    && let Some(fg_ov) = fg.ensure_overlay(&self.device, plane)
+                {
                     list.Barred(&[
                         transition(
                             plane,
@@ -7339,22 +7342,23 @@ impl Host {
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                         ),
                         transition(
-                            &fg.overlay,
+                            &fg_ov,
                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         ),
                     ]);
-                    list.CopyResource(&fg.overlay, plane);
+                    list.CopyResource(&fg_ov, plane);
                     post.push(transition(
                         plane,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                     ));
                     post.push(transition(
-                        &fg.overlay,
+                        &fg_ov,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                     ));
+                    copied_overlay = true;
                 }
                 list.Barred(&post);
                 copy.close();
@@ -7377,7 +7381,7 @@ impl Host {
                 }
                 s.curr_idx = write_idx;
                 s.write_idx = old_prev;
-                s.has_overlay = overlay.is_some();
+                s.has_overlay = copied_overlay;
                 if dt_ms > 5.0 && dt_ms < 2000.0 {
                     s.ema_dt_ms = s.ema_dt_ms * 0.7 + dt_ms * 0.3;
                 }
